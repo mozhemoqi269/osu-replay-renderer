@@ -1,0 +1,7 @@
+/target
+/out
+/.cache
+/fixtures
+*.mp4
+*.webm
+*.log

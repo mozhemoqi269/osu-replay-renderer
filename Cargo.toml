@@ -1,0 +1,13 @@
+[package]
+name = "osu-replay-renderer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A lightweight osu!standard replay renderer designed for fast bot-friendly video output."
+
+[[bin]]
+name = "osu-render"
+path = "src/main.rs"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
