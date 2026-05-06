@@ -982,17 +982,17 @@ struct ReplayClickEvent {
 impl ReplayClickEvents {
     pub(crate) fn new(replay_frames: &[ReplayFrame]) -> Self {
         let mut events = Vec::new();
-        let mut previous_pressed = false;
+        let mut previous_keys = 0_i32;
         for frame in replay_frames {
-            let pressed = is_action_pressed(frame.keys);
-            if pressed && !previous_pressed {
+            let newly_pressed = newly_pressed_action_keys(previous_keys, frame.keys);
+            if newly_pressed != 0 {
                 events.push(ReplayClickEvent {
                     time: frame.time,
                     x: frame.x,
                     y: frame.y,
                 });
             }
-            previous_pressed = pressed;
+            previous_keys = frame.keys;
         }
         Self { events }
     }
@@ -1015,8 +1015,12 @@ impl ReplayClickEvents {
     }
 }
 
-fn is_action_pressed(keys: i32) -> bool {
-    keys & 0b1111 != 0
+fn action_key_mask(keys: i32) -> i32 {
+    keys & 0b1111
+}
+
+fn newly_pressed_action_keys(previous_keys: i32, current_keys: i32) -> i32 {
+    action_key_mask(current_keys) & !action_key_mask(previous_keys)
 }
 
 #[derive(Debug, Clone, Copy)]
