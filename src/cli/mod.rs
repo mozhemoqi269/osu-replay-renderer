@@ -25,6 +25,7 @@ pub struct RenderArgs {
     pub fps: u32,
     pub max_size_mb: u32,
     pub audio_kbps: u32,
+    pub hitsound_offset_ms: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +91,7 @@ pub struct VideoPrototypeArgs {
     pub output_height: u32,
     pub video_kbps: u32,
     pub audio_kbps: u32,
+    pub hitsound_offset_ms: i32,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
@@ -120,14 +122,26 @@ fn parse_render(args: impl Iterator<Item = String>) -> Result<RenderArgs, String
         fps: 60,
         max_size_mb: 50,
         audio_kbps: 128,
+        hitsound_offset_ms: 0,
     };
 
     let mut args = args.peekable();
     while let Some(flag) = args.next() {
         let value = match flag.as_str() {
-            "--beatmap" | "--replay" | "--output" | "--skin" | "--width" | "--height" | "--fps"
-            | "--max-size-mb" | "--audio-kbps" | "--start-ms" | "--duration-ms"
-            | "--render-scale" | "--output-scale" => args
+            "--beatmap"
+            | "--replay"
+            | "--output"
+            | "--skin"
+            | "--width"
+            | "--height"
+            | "--fps"
+            | "--max-size-mb"
+            | "--audio-kbps"
+            | "--start-ms"
+            | "--duration-ms"
+            | "--render-scale"
+            | "--output-scale"
+            | "--hitsound-offset-ms" => args
                 .next()
                 .ok_or_else(|| format!("missing value for {flag}"))?,
             "--help" | "-h" => return Err(help_text()),
@@ -148,6 +162,7 @@ fn parse_render(args: impl Iterator<Item = String>) -> Result<RenderArgs, String
             "--fps" => render_args.fps = parse_positive_u32(&flag, &value)?,
             "--max-size-mb" => render_args.max_size_mb = parse_positive_u32(&flag, &value)?,
             "--audio-kbps" => render_args.audio_kbps = parse_positive_u32(&flag, &value)?,
+            "--hitsound-offset-ms" => render_args.hitsound_offset_ms = parse_i32(&flag, &value)?,
             _ => unreachable!("flag was validated before match"),
         }
     }
@@ -340,14 +355,26 @@ fn parse_video_prototype(args: impl Iterator<Item = String>) -> Result<VideoProt
         output_height: 1080,
         video_kbps: 2500,
         audio_kbps: 128,
+        hitsound_offset_ms: 0,
     };
 
     let mut args = args.peekable();
     while let Some(flag) = args.next() {
         let value = match flag.as_str() {
-            "--beatmap" | "--replay" | "--output" | "--skin" | "--start-ms" | "--duration-ms"
-            | "--fps" | "--render-width" | "--render-height" | "--output-width"
-            | "--output-height" | "--video-kbps" | "--audio-kbps" => args
+            "--beatmap"
+            | "--replay"
+            | "--output"
+            | "--skin"
+            | "--start-ms"
+            | "--duration-ms"
+            | "--fps"
+            | "--render-width"
+            | "--render-height"
+            | "--output-width"
+            | "--output-height"
+            | "--video-kbps"
+            | "--audio-kbps"
+            | "--hitsound-offset-ms" => args
                 .next()
                 .ok_or_else(|| format!("missing value for {flag}"))?,
             "--help" | "-h" => return Err(help_text()),
@@ -368,6 +395,7 @@ fn parse_video_prototype(args: impl Iterator<Item = String>) -> Result<VideoProt
             "--output-height" => video_args.output_height = parse_positive_u32(&flag, &value)?,
             "--video-kbps" => video_args.video_kbps = parse_positive_u32(&flag, &value)?,
             "--audio-kbps" => video_args.audio_kbps = parse_positive_u32(&flag, &value)?,
+            "--hitsound-offset-ms" => video_args.hitsound_offset_ms = parse_i32(&flag, &value)?,
             _ => unreachable!("flag was validated before match"),
         }
     }
@@ -405,6 +433,12 @@ fn parse_non_negative_i32(flag: &str, value: &str) -> Result<i32, String> {
     Ok(parsed)
 }
 
+fn parse_i32(flag: &str, value: &str) -> Result<i32, String> {
+    value
+        .parse::<i32>()
+        .map_err(|_| format!("{flag} must be an integer"))
+}
+
 pub fn help_text() -> String {
-    "usage:\n  osu-render render --beatmap <map.osu|map.osz> --replay <score.osr> --output <out.mp4> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms <ms>] [--width 1920] [--height 1080] [--render-scale native|auto] [--output-scale render|full] [--fps 60] [--max-size-mb 50] [--audio-kbps 128]\n  osu-render frame --beatmap <map.osu|map.osz> --replay <score.osr> --output <out.png> --time-ms <ms> [--skin <dir|skin.osk>] [--width 1920] [--height 1080]\n  osu-render frames --beatmap <map.osu|map.osz> --replay <score.osr> --output-dir <dir> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms 1000] [--fps 60] [--width 1920] [--height 1080]\n  osu-render frames-raw --beatmap <map.osu|map.osz> --replay <score.osr> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms 1000] [--fps 60] [--width 1920] [--height 1080]\n  osu-render video-prototype --beatmap <map.osu|map.osz> --replay <score.osr> --output <out.mp4> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms 1000] [--fps 60] [--render-width 960] [--render-height 540] [--output-width 1920] [--output-height 1080] [--video-kbps 2500] [--audio-kbps 128]".to_string()
+    "usage:\n  osu-render render --beatmap <map.osu|map.osz> --replay <score.osr> --output <out.mp4> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms <ms>] [--width 1920] [--height 1080] [--render-scale native|auto] [--output-scale render|full] [--fps 60] [--max-size-mb 50] [--audio-kbps 128] [--hitsound-offset-ms 0]\n  osu-render frame --beatmap <map.osu|map.osz> --replay <score.osr> --output <out.png> --time-ms <ms> [--skin <dir|skin.osk>] [--width 1920] [--height 1080]\n  osu-render frames --beatmap <map.osu|map.osz> --replay <score.osr> --output-dir <dir> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms 1000] [--fps 60] [--width 1920] [--height 1080]\n  osu-render frames-raw --beatmap <map.osu|map.osz> --replay <score.osr> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms 1000] [--fps 60] [--width 1920] [--height 1080]\n  osu-render video-prototype --beatmap <map.osu|map.osz> --replay <score.osr> --output <out.mp4> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms 1000] [--fps 60] [--render-width 960] [--render-height 540] [--output-width 1920] [--output-height 1080] [--video-kbps 2500] [--audio-kbps 128] [--hitsound-offset-ms 0]".to_string()
 }

@@ -26,6 +26,7 @@ pub struct RenderPlan {
     pub duration_ms: Option<u32>,
     pub max_size_mb: u32,
     pub audio_kbps: u32,
+    pub hitsound_offset_ms: i32,
     pub estimated_duration_ms: Option<u32>,
     pub video_bitrate_kbps: Option<u32>,
     pub timeline_summary: TimelineSummary,
@@ -43,6 +44,7 @@ impl RenderPlan {
         let duration_ms = args.duration_ms;
         let max_size_mb = args.max_size_mb;
         let audio_kbps = args.audio_kbps;
+        let hitsound_offset_ms = args.hitsound_offset_ms;
 
         let replay_metadata = parse_replay_metadata(&args.replay)?;
         let replay_frames = parse_replay_frames(&replay_metadata)?;
@@ -81,6 +83,7 @@ impl RenderPlan {
             duration_ms,
             max_size_mb,
             audio_kbps,
+            hitsound_offset_ms,
             estimated_duration_ms,
             video_bitrate_kbps,
             timeline_summary,

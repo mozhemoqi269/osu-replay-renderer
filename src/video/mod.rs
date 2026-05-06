@@ -86,6 +86,7 @@ pub fn render_video(args: RenderArgs) -> Result<RenderVideoResult, String> {
         output_height,
         video_kbps,
         audio_kbps: plan.audio_kbps,
+        hitsound_offset_ms: plan.hitsound_offset_ms,
     };
     let result = render_video_with_audio(prototype_args, audio_path.as_deref())?;
     Ok(RenderVideoResult {
@@ -126,6 +127,7 @@ fn render_video_with_audio(
     let actual_duration_ms = plan.duration_ms;
     let frame_bytes = frame_buffer_bytes(args.render_width, args.render_height)?;
     let hitsound_track = prepare_hitsound_track(&args, &plan)?;
+    let temp_output = temporary_video_output_path(&args.output);
     let start = Instant::now();
     let mut command = Command::new("ffmpeg");
     command
@@ -176,7 +178,7 @@ fn render_video_with_audio(
         (true, Some(_)) => {
             command
                 .arg("-filter_complex")
-                .arg("[1:a][2:a]amix=inputs=2:duration=first:dropout_transition=0[aout]")
+                .arg("[1:a]volume=0.74[bg];[2:a]volume=2.05[hs];[bg][hs]amix=inputs=2:duration=first:dropout_transition=0[aout]")
                 .arg("-map")
                 .arg("[aout]")
                 .arg("-c:a")
@@ -210,7 +212,7 @@ fn render_video_with_audio(
     command
         .arg("-movflags")
         .arg("+faststart")
-        .arg(&args.output)
+        .arg(&temp_output)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command
@@ -222,6 +224,7 @@ fn render_video_with_audio(
         let output = child
             .wait_with_output()
             .map_err(|wait_error| format!("{error}; wait for ffmpeg: {wait_error}"))?;
+        let _ = fs::remove_file(&temp_output);
         return Err(format!(
             "{error}; ffmpeg stderr: {}",
             String::from_utf8_lossy(&output.stderr)
@@ -232,9 +235,19 @@ fn render_video_with_audio(
         .wait_with_output()
         .map_err(|error| format!("wait for ffmpeg: {error}"))?;
     if !output.status.success() {
+        let _ = fs::remove_file(&temp_output);
         return Err(format!(
             "ffmpeg failed: {}",
             String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    if let Err(error) = fs::rename(&temp_output, &args.output) {
+        let _ = fs::remove_file(&temp_output);
+        return Err(format!(
+            "move temporary output {} to {}: {error}",
+            temp_output.display(),
+            args.output.display()
         ));
     }
 
@@ -383,6 +396,8 @@ fn prepare_hitsound_track(
         return Ok(None);
     };
     let mut bank = HitsoundBank::new(skin_dir);
+    let click_events = frame::ReplayClickEvents::new(plan.replay_frames());
+    let replay_hit_window = frame::replay_hit_window_ms(plan.beatmap());
     if bank
         .get(SampleSet::Normal, SampleKind::HitNormal, 0)?
         .is_none()
@@ -393,17 +408,29 @@ fn prepare_hitsound_track(
     let duration_frames = ms_to_sample_index(args.duration_ms as i32 + 900).saturating_add(1);
     let mut mix = vec![0.0_f32; duration_frames.saturating_mul(HITSOUND_CHANNELS)];
     let mut event_count = 0_usize;
+    let mut combo = 0_u32;
 
     for (object_index, object) in plan.beatmap().hit_objects.iter().enumerate() {
-        let relative_ms = object.time - args.start_ms;
-        if relative_ms < -500 || relative_ms > args.duration_ms as i32 + 500 {
-            continue;
-        }
         let timing = timing_point_at(plan.beatmap(), object.time);
         let volume = object_volume(&object.sample, timing.volume);
-        if plan.is_miss_at_object(object_index) {
-            event_count += mix_miss_hitsound(&mut mix, &mut bank, relative_ms, volume)?;
+        let judgement = plan.judgement_for_object(object_index);
+        if judgement == Some(crate::frame::JudgementResult::Miss) {
+            let relative_ms = object.time - args.start_ms + args.hitsound_offset_ms;
+            if relative_ms < -500 || relative_ms > args.duration_ms as i32 + 500 {
+                combo = 0;
+                continue;
+            }
+            event_count += mix_miss_hitsound(&mut mix, &mut bank, relative_ms, volume, combo)?;
+            combo = 0;
         } else {
+            let hit_time = click_events
+                .nearest_time(object.time, replay_hit_window)
+                .unwrap_or(object.time);
+            let relative_ms = hit_time - args.start_ms + args.hitsound_offset_ms;
+            if relative_ms < -500 || relative_ms > args.duration_ms as i32 + 500 {
+                combo = combo.saturating_add(1);
+                continue;
+            }
             event_count += mix_object_hitsounds(
                 &mut mix,
                 &mut bank,
@@ -412,6 +439,7 @@ fn prepare_hitsound_track(
                 timing,
                 relative_ms,
             )?;
+            combo = combo.saturating_add(1);
         }
         if let HitObjectKind::Slider { repeat_count, .. } = &object.kind {
             let sample_set = effective_sample_set(object.sample.normal_set, timing.sample_set);
@@ -427,6 +455,7 @@ fn prepare_hitsound_track(
                 *repeat_count,
                 args.start_ms,
                 args.duration_ms,
+                args.hitsound_offset_ms,
                 volume * 0.62,
             );
         }
@@ -449,6 +478,7 @@ fn mix_slider_ticks(
     repeat_count: i32,
     render_start_ms: i32,
     render_duration_ms: u32,
+    hitsound_offset_ms: i32,
     volume: f32,
 ) -> usize {
     let span = (object_end_time - object_time).max(1);
@@ -458,7 +488,7 @@ fn mix_slider_ticks(
     for tick_index in 1..=tick_count {
         let tick_time = object_time
             + (f64::from(span) * f64::from(tick_index) / f64::from(tick_count + 1)).round() as i32;
-        let relative_ms = tick_time - render_start_ms;
+        let relative_ms = tick_time - render_start_ms + hitsound_offset_ms;
         if relative_ms < -250 || relative_ms > render_duration_ms as i32 + 250 {
             continue;
         }
@@ -490,24 +520,24 @@ fn mix_object_hitsounds(
     let mut count = 0_usize;
 
     if let Some(sample) = bank.get(normal_set, SampleKind::HitNormal, sample_index)? {
-        mix_sample(mix, sample, relative_ms, volume * 0.58);
+        mix_sample(mix, sample, relative_ms, volume * 0.92);
         count += 1;
     }
     if hit_sound & 2 != 0 {
         if let Some(sample) = bank.get(addition_set, SampleKind::HitWhistle, sample_index)? {
-            mix_sample(mix, sample, relative_ms, volume * 0.46);
+            mix_sample(mix, sample, relative_ms, volume * 0.78);
             count += 1;
         }
     }
     if hit_sound & 4 != 0 {
         if let Some(sample) = bank.get(addition_set, SampleKind::HitFinish, sample_index)? {
-            mix_sample(mix, sample, relative_ms, volume * 0.46);
+            mix_sample(mix, sample, relative_ms, volume * 0.78);
             count += 1;
         }
     }
     if hit_sound & 8 != 0 {
         if let Some(sample) = bank.get(addition_set, SampleKind::HitClap, sample_index)? {
-            mix_sample(mix, sample, relative_ms, volume * 0.46);
+            mix_sample(mix, sample, relative_ms, volume * 0.78);
             count += 1;
         }
     }
@@ -519,13 +549,12 @@ fn mix_miss_hitsound(
     bank: &mut HitsoundBank,
     relative_ms: i32,
     volume: f32,
+    combo_before_miss: u32,
 ) -> Result<usize, String> {
-    if let Some(sample) = bank.get(SampleSet::Normal, SampleKind::ComboBreak, 0)? {
-        mix_sample(mix, sample, relative_ms, volume * 0.72);
-        return Ok(1);
-    }
-    if let Some(sample) = bank.get(SampleSet::Normal, SampleKind::HitNormal, 0)? {
-        mix_sample(mix, sample, relative_ms, volume * 0.34);
+    if combo_before_miss >= 20
+        && let Some(sample) = bank.get(SampleSet::Normal, SampleKind::ComboBreak, 0)?
+    {
+        mix_sample(mix, sample, relative_ms, volume * 1.05);
         return Ok(1);
     }
     Ok(0)
@@ -692,8 +721,14 @@ fn mix_sample(mix: &mut [f32], sample: &HitsoundSample, relative_ms: i32, volume
     let sample_len = sample.frames * HITSOUND_CHANNELS;
     let len = available.min(sample_len);
     for index in 0..len {
-        mix[mix_start + index] += sample.samples[index] * volume;
+        let mixed = mix[mix_start + index] + sample.samples[index] * volume;
+        mix[mix_start + index] = soft_limit(mixed);
     }
+}
+
+fn soft_limit(sample: f32) -> f32 {
+    let x = sample.clamp(-4.0, 4.0);
+    x / (1.0 + x.abs() * 0.38)
 }
 
 fn ms_to_sample_index(ms: i32) -> usize {
@@ -736,6 +771,16 @@ fn temporary_hitsound_path(output: &Path) -> PathBuf {
         .and_then(|value| value.to_str())
         .unwrap_or("render.mp4");
     path.set_file_name(format!("{filename}.hitsounds.wav"));
+    path
+}
+
+fn temporary_video_output_path(output: &Path) -> PathBuf {
+    let mut path = output.to_path_buf();
+    let filename = output
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("render.mp4");
+    path.set_file_name(format!("{filename}.partial.mp4"));
     path
 }
 

@@ -5,6 +5,7 @@ use std::path::Path;
 pub struct Beatmap {
     pub audio_filename: Option<String>,
     pub background_filename: Option<String>,
+    pub stack_leniency: f64,
     pub title: String,
     pub artist: String,
     pub creator: String,
@@ -47,6 +48,8 @@ pub struct TimingPoint {
 pub struct HitObject {
     pub x: i32,
     pub y: i32,
+    pub stacked_x: f64,
+    pub stacked_y: f64,
     pub time: i32,
     pub kind: HitObjectKind,
     pub hit_sound: i32,
@@ -128,6 +131,8 @@ pub fn parse_beatmap_str(content: &str) -> Result<Beatmap, String> {
             Section::General => parse_key_value(line, |key, value| {
                 if key == "AudioFilename" {
                     builder.audio_filename = Some(value.to_string());
+                } else if key == "StackLeniency" {
+                    builder.stack_leniency = parse_f64(value, builder.stack_leniency);
                 }
             }),
             Section::Metadata => parse_key_value(line, |key, value| match key {
@@ -190,6 +195,12 @@ pub fn parse_beatmap_str(content: &str) -> Result<Beatmap, String> {
         builder.slider_multiplier,
     );
     apply_combo_metadata(&mut builder.hit_objects);
+    apply_stacking(
+        &mut builder.hit_objects,
+        builder.stack_leniency,
+        builder.circle_size,
+        builder.approach_rate,
+    );
     Ok(builder.build())
 }
 
@@ -251,6 +262,8 @@ fn parse_hit_object(line: &str) -> Result<Option<HitObject>, String> {
     Ok(Some(HitObject {
         x: parse_required_i32(fields[0], "hit object x")?,
         y: parse_required_i32(fields[1], "hit object y")?,
+        stacked_x: parse_required_i32(fields[0], "hit object x")? as f64,
+        stacked_y: parse_required_i32(fields[1], "hit object y")? as f64,
         time,
         kind,
         hit_sound: parse_required_i32(fields[4], "hit object hit sound")?,
@@ -295,6 +308,66 @@ fn apply_combo_metadata(hit_objects: &mut [HitObject]) {
         object.combo_index = combo_index;
         object.combo_number = combo_number;
     }
+}
+
+fn apply_stacking(
+    hit_objects: &mut [HitObject],
+    stack_leniency: f64,
+    circle_size: f64,
+    approach_rate: f64,
+) {
+    if hit_objects.len() <= 1 {
+        return;
+    }
+
+    let stack_threshold =
+        (approach_preempt_ms(approach_rate) as f64 * stack_leniency.clamp(0.0, 1.0)) as i32;
+    let stack_distance = 3.0_f64;
+    let stack_offset = stack_offset(circle_size);
+    let mut stack_heights = vec![0_i32; hit_objects.len()];
+
+    for index in (0..hit_objects.len()).rev() {
+        let object_time = hit_objects[index].time;
+        for next_index in (index + 1)..hit_objects.len() {
+            if hit_objects[next_index].time - object_time > stack_threshold {
+                break;
+            }
+            if object_distance(&hit_objects[index], &hit_objects[next_index]) <= stack_distance {
+                stack_heights[index] = stack_heights[next_index] + 1;
+                break;
+            }
+        }
+    }
+
+    for (index, object) in hit_objects.iter_mut().enumerate() {
+        let offset = f64::from(stack_heights[index]) * stack_offset;
+        object.stacked_x = f64::from(object.x) - offset;
+        object.stacked_y = f64::from(object.y) - offset;
+    }
+}
+
+fn object_distance(a: &HitObject, b: &HitObject) -> f64 {
+    let dx = f64::from(a.x - b.x);
+    let dy = f64::from(a.y - b.y);
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn stack_offset(circle_size: f64) -> f64 {
+    let scale = osu_circle_radius(circle_size) / 64.0;
+    (6.4 * scale).clamp(3.0, 9.0)
+}
+
+fn approach_preempt_ms(approach_rate: f64) -> i32 {
+    let ar = approach_rate.clamp(0.0, 10.0);
+    if ar < 5.0 {
+        (1800.0 - 120.0 * ar).round() as i32
+    } else {
+        (1200.0 - 150.0 * (ar - 5.0)).round() as i32
+    }
+}
+
+fn osu_circle_radius(circle_size: f64) -> f64 {
+    (54.4 - 4.48 * circle_size).max(8.0)
 }
 
 fn apply_slider_end_times(
@@ -418,6 +491,7 @@ struct ActiveTiming {
 struct BeatmapBuilder {
     audio_filename: Option<String>,
     background_filename: Option<String>,
+    stack_leniency: f64,
     title: String,
     artist: String,
     creator: String,
@@ -440,6 +514,7 @@ impl Default for BeatmapBuilder {
         Self {
             audio_filename: None,
             background_filename: None,
+            stack_leniency: 0.7,
             title: String::new(),
             artist: String::new(),
             creator: String::new(),
@@ -464,6 +539,7 @@ impl BeatmapBuilder {
         Beatmap {
             audio_filename: self.audio_filename,
             background_filename: self.background_filename,
+            stack_leniency: self.stack_leniency,
             title: self.title,
             artist: self.artist,
             creator: self.creator,

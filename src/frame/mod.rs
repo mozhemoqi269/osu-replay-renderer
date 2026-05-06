@@ -573,6 +573,10 @@ impl RawFrameRenderPlan {
         &self.context.beatmap
     }
 
+    pub(crate) fn replay_frames(&self) -> &[ReplayFrame] {
+        &self.context.replay_frames
+    }
+
     pub(crate) fn skin_dir(&self) -> Option<&Path> {
         self.context.skin_dir.as_deref()
     }
@@ -582,6 +586,12 @@ impl RawFrameRenderPlan {
             .replay_visual_timeline
             .judgement_for_object(object_index)
             == Some(JudgementResult::Miss)
+    }
+
+    pub(crate) fn judgement_for_object(&self, object_index: usize) -> Option<JudgementResult> {
+        self.context
+            .replay_visual_timeline
+            .judgement_for_object(object_index)
     }
 }
 
@@ -599,7 +609,10 @@ impl FrameRenderContext {
     ) -> Result<Self, String> {
         let replay_frames = parse_replay_frames(replay_metadata)?;
         let resolved_inputs = assets::resolve_inputs(beatmap, replay, skin, replay_metadata)?;
-        let beatmap = parse_beatmap(&resolved_inputs.beatmap_path)?;
+        let beatmap = apply_gameplay_mods(
+            parse_beatmap(&resolved_inputs.beatmap_path)?,
+            replay_metadata.mods,
+        );
         let replay_visual_timeline =
             ReplayVisualTimeline::new(&beatmap, replay_metadata, &replay_frames);
         let background_path = resolve_background_path(&resolved_inputs.beatmap_dir, &beatmap);
@@ -624,6 +637,47 @@ impl FrameRenderContext {
             skin_assets,
         })
     }
+}
+
+fn apply_gameplay_mods(mut beatmap: Beatmap, mods: i32) -> Beatmap {
+    if has_hard_rock(mods) {
+        beatmap.circle_size = (beatmap.circle_size * 1.3).min(10.0);
+        beatmap.overall_difficulty = (beatmap.overall_difficulty * 1.4).min(10.0);
+        beatmap.approach_rate = (beatmap.approach_rate * 1.4).min(10.0);
+        for object in &mut beatmap.hit_objects {
+            object.y = OSU_PLAYFIELD_HEIGHT as i32 - object.y;
+            object.stacked_y = OSU_PLAYFIELD_HEIGHT - object.stacked_y;
+            if let HitObjectKind::Slider { curve, .. } = &mut object.kind {
+                *curve = mirror_slider_curve(curve);
+            }
+        }
+    }
+
+    beatmap
+}
+
+fn mirror_slider_curve(curve: &str) -> String {
+    let mut parts = curve.split('|');
+    let Some(kind) = parts.next() else {
+        return curve.to_string();
+    };
+
+    let mut mirrored = String::from(kind);
+    for point in parts {
+        if let Some((x, y)) = point.split_once(':')
+            && let Ok(parsed_y) = y.parse::<i32>()
+        {
+            let mirrored_y = OSU_PLAYFIELD_HEIGHT as i32 - parsed_y;
+            mirrored.push('|');
+            mirrored.push_str(x);
+            mirrored.push(':');
+            mirrored.push_str(&mirrored_y.to_string());
+            continue;
+        }
+        mirrored.push('|');
+        mirrored.push_str(point);
+    }
+    mirrored
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -807,6 +861,10 @@ impl ReplayVisualTimeline {
             / f64::from((self.last_time - self.first_time).max(1)))
         .clamp(0.0, 1.0)
     }
+
+    fn mods(&self) -> i32 {
+        self.mods
+    }
 }
 
 fn replay_accuracy(replay_metadata: &ReplayMetadata) -> f64 {
@@ -902,7 +960,7 @@ fn judgement_penalty(
     let Some(click) = click_events.nearest(object.time, hit_windows.hit50) else {
         return 8.0;
     };
-    let cursor_distance = distance((object.x as f64, object.y as f64), (click.x, click.y));
+    let cursor_distance = distance((object.stacked_x, object.stacked_y), (click.x, click.y));
     let delta = (click.time - object.time).abs();
     let timing_penalty = f64::from(delta) / f64::from(hit_windows.hit50.max(1));
     let distance_penalty = cursor_distance / (radius * 1.38).max(1.0);
@@ -910,7 +968,7 @@ fn judgement_penalty(
 }
 
 #[derive(Debug, Clone)]
-struct ReplayClickEvents {
+pub(crate) struct ReplayClickEvents {
     events: Vec<ReplayClickEvent>,
 }
 
@@ -922,7 +980,7 @@ struct ReplayClickEvent {
 }
 
 impl ReplayClickEvents {
-    fn new(replay_frames: &[ReplayFrame]) -> Self {
+    pub(crate) fn new(replay_frames: &[ReplayFrame]) -> Self {
         let mut events = Vec::new();
         let mut previous_pressed = false;
         for frame in replay_frames {
@@ -951,6 +1009,10 @@ impl ReplayClickEvents {
             .min_by_key(|event| (event.time - time).abs())
             .copied()
     }
+
+    pub(crate) fn nearest_time(&self, time: i32, window: i32) -> Option<i32> {
+        self.nearest(time, window).map(|event| event.time)
+    }
 }
 
 fn is_action_pressed(keys: i32) -> bool {
@@ -969,6 +1031,10 @@ impl HitWindows {
             hit50: (200.0 - 10.0 * od).round() as i32,
         }
     }
+}
+
+pub(crate) fn replay_hit_window_ms(beatmap: &Beatmap) -> i32 {
+    HitWindows::from_od(beatmap.overall_difficulty).hit50
 }
 
 fn render_preview_png(
@@ -1151,6 +1217,7 @@ fn draw_preview_canvas(
     height: u32,
 ) -> PreviewStats {
     let transform = PlayfieldTransform::new(width, height);
+    let mods = replay_visual_timeline.mods();
 
     draw_follow_points(
         canvas,
@@ -1171,6 +1238,7 @@ fn draw_preview_canvas(
             transform,
             skin_assets,
             beatmap,
+            mods,
             object,
             prepared_object,
             time_ms,
@@ -1200,6 +1268,7 @@ fn draw_preview_canvas(
         canvas,
         replay_visual_timeline,
         prepared_hit_objects,
+        beatmap,
         skin_assets,
         time_ms,
     );
@@ -1807,31 +1876,40 @@ fn draw_hit_bursts(
     canvas: &mut Canvas,
     replay_visual_timeline: &ReplayVisualTimeline,
     prepared_hit_objects: &PreparedHitObjects,
+    beatmap: &Beatmap,
     skin_assets: &PreparedSkinAssets,
     time_ms: i32,
 ) {
-    for judgement in replay_visual_timeline.recent_judgements(time_ms, 360) {
+    for judgement in replay_visual_timeline.recent_judgements(time_ms, 800) {
+        let lifetime_ms = judgement_visibility_ms(judgement.result);
         let age = time_ms - judgement.time;
-        if !(0..=360).contains(&age) {
+        if !(0..=lifetime_ms).contains(&age) {
             continue;
         }
-        let alpha = ((1.0 - f64::from(age) / 360.0).clamp(0.0, 1.0) * 210.0) as u8;
+        let alpha = judgement_alpha(judgement.result, age, lifetime_ms);
+        if alpha == 0 {
+            continue;
+        }
         let Some(prepared) = prepared_hit_objects.objects.get(judgement.object_index) else {
             continue;
         };
+        let Some(object) = beatmap.hit_objects.get(judgement.object_index) else {
+            continue;
+        };
+        let (anchor_x, anchor_y) = judgement_anchor(prepared, object, judgement.result);
         if judgement.result != JudgementResult::Miss {
-            draw_hit_lighting(
-                canvas,
-                prepared.screen_x,
-                prepared.screen_y,
-                judgement.result,
-                age,
-            );
+            draw_hit_lighting(canvas, anchor_x, anchor_y, judgement.result, age);
         }
-        let y = prepared.screen_y - f64::from(age) * 0.05;
+        let y = judgement_display_y(anchor_y, judgement.result, age);
         if let Some(image) = judgement_image(skin_assets, judgement.result) {
             if image.width() > 2 && image.height() > 2 {
-                canvas.draw_centered_image_native(image, prepared.screen_x, y, alpha);
+                canvas.draw_centered_image_scaled(
+                    image,
+                    anchor_x,
+                    y,
+                    judgement_scale(judgement.result, age, lifetime_ms),
+                    alpha,
+                );
             }
         }
     }
@@ -1876,6 +1954,64 @@ fn judgement_image(
         JudgementResult::Hit50 => skin_assets.hit50.as_ref().or(skin_assets.hit300.as_ref()),
         JudgementResult::Miss => skin_assets.hit0.as_ref(),
     }
+}
+
+fn judgement_visibility_ms(result: JudgementResult) -> i32 {
+    match result {
+        JudgementResult::Hit300 => 420,
+        JudgementResult::Hit100 => 700,
+        JudgementResult::Hit50 => 650,
+        JudgementResult::Miss => 760,
+    }
+}
+
+fn judgement_alpha(result: JudgementResult, age_ms: i32, lifetime_ms: i32) -> u8 {
+    let hold_ms = match result {
+        JudgementResult::Hit300 => 40,
+        JudgementResult::Hit100 => 120,
+        JudgementResult::Hit50 => 100,
+        JudgementResult::Miss => 140,
+    };
+    if age_ms <= hold_ms {
+        return 255;
+    }
+    let fade = 1.0 - f64::from(age_ms - hold_ms) / f64::from((lifetime_ms - hold_ms).max(1));
+    (fade.clamp(0.0, 1.0) * 255.0) as u8
+}
+
+fn judgement_scale(result: JudgementResult, age_ms: i32, lifetime_ms: i32) -> f64 {
+    let intro = (f64::from(age_ms) / 90.0).clamp(0.0, 1.0);
+    let outro = (f64::from(age_ms) / f64::from(lifetime_ms.max(1))).clamp(0.0, 1.0);
+    let base = match result {
+        JudgementResult::Hit300 => 1.0,
+        JudgementResult::Hit100 => 1.08,
+        JudgementResult::Hit50 => 1.05,
+        JudgementResult::Miss => 1.14,
+    };
+    base * (0.94 + intro * 0.06 + outro * 0.02)
+}
+
+fn judgement_display_y(anchor_y: f64, result: JudgementResult, age_ms: i32) -> f64 {
+    match result {
+        JudgementResult::Miss => anchor_y - 6.0 + f64::from(age_ms) * 0.01,
+        _ => anchor_y - f64::from(age_ms) * 0.018,
+    }
+}
+
+fn judgement_anchor(
+    prepared_object: &PreparedHitObject,
+    object: &HitObject,
+    result: JudgementResult,
+) -> (f64, f64) {
+    if matches!(object.kind, HitObjectKind::Slider { .. }) && result != JudgementResult::Miss {
+        return prepared_object
+            .slider_screen_points
+            .last()
+            .copied()
+            .unwrap_or((prepared_object.screen_x, prepared_object.screen_y));
+    }
+
+    (prepared_object.screen_x, prepared_object.screen_y)
 }
 
 fn draw_prepared_cursor_trail(canvas: &mut Canvas, points: &[PreparedCursorTrailPoint]) {
@@ -2587,7 +2723,7 @@ impl PreparedHitObject {
         slider_radius: f64,
         prepare_slider_pixels: bool,
     ) -> Self {
-        let (screen_x, screen_y) = transform.map(f64::from(object.x), f64::from(object.y));
+        let (screen_x, screen_y) = transform.map(object.stacked_x, object.stacked_y);
         let slider_screen_points = match object.kind {
             HitObjectKind::Slider { ref curve, .. } => slider_points(object, curve)
                 .into_iter()
@@ -2769,6 +2905,7 @@ fn draw_hit_object(
     transform: PlayfieldTransform,
     skin_assets: &PreparedSkinAssets,
     beatmap: &Beatmap,
+    mods: i32,
     object: &HitObject,
     prepared_object: &PreparedHitObject,
     time_ms: i32,
@@ -2784,7 +2921,7 @@ fn draw_hit_object(
     let (x, y) = (prepared_object.screen_x, prepared_object.screen_y);
     let radius = osu_circle_radius(beatmap.circle_size) * transform.scale;
     let approach_progress = approach_progress(object.time, time_ms, preempt_ms);
-    let alpha = object_alpha(object, time_ms, preempt_ms, fade_in_ms);
+    let alpha = object_alpha(object, time_ms, preempt_ms, fade_in_ms, mods);
     if alpha == 0 {
         return HitObjectDrawResult::hidden();
     }
@@ -2803,7 +2940,7 @@ fn draw_hit_object(
                 object.combo_number,
                 alpha,
             );
-            if time_ms < object.time {
+            if time_ms < object.time && !has_hidden(mods) {
                 draw_approach_circle(
                     canvas,
                     skin_assets,
@@ -2816,56 +2953,73 @@ fn draw_hit_object(
         }
         HitObjectKind::Slider { repeat_count, .. } => {
             let slider_alpha = slider_object_alpha(object, time_ms, alpha);
-            let slider_combo_color = combo_color.with_alpha(slider_alpha);
-            slider_body_visible =
-                draw_slider_body(canvas, skin_assets, prepared_object, radius, slider_alpha);
-            if let Some(&(end_x, end_y)) = prepared_object.slider_screen_points.last() {
+            let slider_head_alpha = slider_head_alpha(object, time_ms, slider_alpha);
+            let slider_head_color = combo_color.with_alpha(slider_head_alpha);
+            let (slider_head_x, slider_head_y) =
+                slider_head_draw_position(prepared_object, object, x, y, time_ms);
+            let slider_head_combo_alpha =
+                slider_head_combo_alpha(object, time_ms, slider_head_alpha);
+            let slider_body_progress =
+                slider_body_progress(object, prepared_object, time_ms, preempt_ms, fade_in_ms);
+            slider_body_visible = draw_slider_body(
+                canvas,
+                skin_assets,
+                prepared_object,
+                radius,
+                slider_alpha,
+                slider_body_progress,
+            );
+            if slider_body_progress.end >= 0.995 {
+                if let Some(&(end_x, end_y)) = prepared_object.slider_screen_points.last() {
+                    draw_circle_with_skin(
+                        canvas,
+                        skin_assets,
+                        end_x,
+                        end_y,
+                        radius,
+                        (slider_alpha as f64 * 0.78) as u8,
+                        combo_color.with_alpha((slider_alpha as f64 * 0.78) as u8),
+                    );
+                    if repeat_count > 1 {
+                        draw_reverse_arrow(
+                            canvas,
+                            skin_assets,
+                            prepared_object,
+                            SliderReverseEnd::Tail,
+                            (slider_alpha as f64 * 0.86) as u8,
+                        );
+                    }
+                    if repeat_count > 2 {
+                        draw_reverse_arrow(
+                            canvas,
+                            skin_assets,
+                            prepared_object,
+                            SliderReverseEnd::Head,
+                            (slider_alpha as f64 * 0.72) as u8,
+                        );
+                    }
+                }
+            }
+            if time_ms <= object.time {
                 draw_circle_with_skin(
                     canvas,
                     skin_assets,
-                    end_x,
-                    end_y,
+                    slider_head_x,
+                    slider_head_y,
                     radius,
-                    (slider_alpha as f64 * 0.78) as u8,
-                    combo_color.with_alpha((slider_alpha as f64 * 0.78) as u8),
+                    slider_head_alpha,
+                    slider_head_color,
                 );
-                if repeat_count > 1 {
-                    draw_reverse_arrow(
-                        canvas,
-                        skin_assets,
-                        prepared_object,
-                        SliderReverseEnd::Tail,
-                        (slider_alpha as f64 * 0.86) as u8,
-                    );
-                }
-                if repeat_count > 2 {
-                    draw_reverse_arrow(
-                        canvas,
-                        skin_assets,
-                        prepared_object,
-                        SliderReverseEnd::Head,
-                        (slider_alpha as f64 * 0.72) as u8,
-                    );
-                }
+                draw_combo_number(
+                    canvas,
+                    skin_assets,
+                    slider_head_x,
+                    slider_head_y,
+                    radius,
+                    object.combo_number,
+                    slider_head_combo_alpha,
+                );
             }
-            draw_circle_with_skin(
-                canvas,
-                skin_assets,
-                x,
-                y,
-                radius,
-                slider_alpha,
-                slider_combo_color,
-            );
-            draw_combo_number(
-                canvas,
-                skin_assets,
-                x,
-                y,
-                radius,
-                object.combo_number,
-                slider_alpha,
-            );
             draw_slider_ball(
                 canvas,
                 skin_assets,
@@ -2875,6 +3029,26 @@ fn draw_hit_object(
                 radius,
                 slider_alpha,
             );
+            if time_ms > object.time {
+                draw_circle_with_skin(
+                    canvas,
+                    skin_assets,
+                    slider_head_x,
+                    slider_head_y,
+                    radius,
+                    slider_head_alpha,
+                    slider_head_color,
+                );
+                draw_combo_number(
+                    canvas,
+                    skin_assets,
+                    slider_head_x,
+                    slider_head_y,
+                    radius,
+                    object.combo_number,
+                    slider_head_combo_alpha,
+                );
+            }
             draw_slider_follow_circle(
                 canvas,
                 skin_assets,
@@ -2890,8 +3064,9 @@ fn draw_hit_object(
                 object,
                 time_ms,
                 slider_alpha,
+                slider_body_progress.end,
             );
-            if time_ms < object.time {
+            if time_ms < object.time && !has_hidden(mods) {
                 draw_approach_circle(
                     canvas,
                     skin_assets,
@@ -2941,11 +3116,31 @@ impl HitObjectDrawResult {
     }
 }
 
-fn object_alpha(object: &HitObject, time_ms: i32, preempt_ms: i32, fade_in_ms: i32) -> u8 {
+fn object_alpha(
+    object: &HitObject,
+    time_ms: i32,
+    preempt_ms: i32,
+    fade_in_ms: i32,
+    mods: i32,
+) -> u8 {
     if time_ms < object.time {
         let age = time_ms - (object.time - preempt_ms);
-        let alpha = f64::from(age) / f64::from(fade_in_ms.max(1));
-        return (alpha.clamp(0.0, 1.0) * 255.0) as u8;
+        let fade_in = f64::from(age) / f64::from((fade_in_ms / 2).max(1));
+        if has_hidden(mods) {
+            let fade_out_duration = ((preempt_ms as f64 * 0.32).round() as i32).max(120);
+            let fade_out_start = object.time - fade_out_duration;
+            let alpha = if time_ms < fade_out_start {
+                fade_in.clamp(0.0, 1.0)
+            } else {
+                let fade_out = f64::from(object.time - time_ms) / f64::from(fade_out_duration);
+                fade_in.clamp(0.0, 1.0).min(fade_out.clamp(0.0, 1.0))
+            };
+            return (alpha * 255.0) as u8;
+        }
+        return (fade_in.clamp(0.0, 1.0) * 255.0) as u8;
+    }
+    if has_hidden(mods) && !matches!(object.kind, HitObjectKind::Slider { .. }) {
+        return 0;
     }
     let fade_ms = match object.kind {
         HitObjectKind::Circle => 35.0,
@@ -2956,15 +3151,109 @@ fn object_alpha(object: &HitObject, time_ms: i32, preempt_ms: i32, fade_in_ms: i
     (fade.clamp(0.0, 1.0) * 255.0) as u8
 }
 
-fn slider_object_alpha(object: &HitObject, time_ms: i32, base_alpha: u8) -> u8 {
+fn has_hidden(mods: i32) -> bool {
+    mods & (1 << 3) != 0
+}
+
+fn has_hard_rock(mods: i32) -> bool {
+    mods & (1 << 4) != 0
+}
+
+fn slider_object_alpha(object: &HitObject, _time_ms: i32, base_alpha: u8) -> u8 {
     if !matches!(object.kind, HitObjectKind::Slider { .. }) {
         return base_alpha;
     }
-    if time_ms <= object.end_time {
+    base_alpha
+}
+
+fn slider_snake_progress(
+    object: &HitObject,
+    time_ms: i32,
+    preempt_ms: i32,
+    fade_in_ms: i32,
+) -> f64 {
+    let HitObjectKind::Slider { .. } = object.kind else {
+        return 1.0;
+    };
+    if time_ms >= object.time {
+        return 1.0;
+    }
+
+    let visible_start = object.time - preempt_ms;
+    let snake_start = (object.time - fade_in_ms).max(visible_start);
+    let snake_duration = (object.time - snake_start).max(1);
+    (f64::from(time_ms - snake_start) / f64::from(snake_duration)).clamp(0.0, 1.0)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SliderBodyProgress {
+    start: f64,
+    end: f64,
+}
+
+fn slider_body_progress(
+    object: &HitObject,
+    prepared_object: &PreparedHitObject,
+    time_ms: i32,
+    preempt_ms: i32,
+    fade_in_ms: i32,
+) -> SliderBodyProgress {
+    if time_ms < object.time {
+        return SliderBodyProgress {
+            start: 0.0,
+            end: slider_snake_progress(object, time_ms, preempt_ms, fade_in_ms),
+        };
+    }
+
+    let Some(current) = slider_ball_path_progress(prepared_object, object, time_ms) else {
+        return SliderBodyProgress {
+            start: 0.0,
+            end: 1.0,
+        };
+    };
+
+    SliderBodyProgress {
+        start: current,
+        end: 1.0,
+    }
+}
+
+fn slider_head_alpha(object: &HitObject, time_ms: i32, base_alpha: u8) -> u8 {
+    let HitObjectKind::Slider { .. } = object.kind else {
+        return base_alpha;
+    };
+    if time_ms <= object.time {
         return base_alpha;
     }
-    let fade_out = (1.0 - f64::from(time_ms - object.end_time) / 180.0).clamp(0.0, 1.0);
-    (f64::from(base_alpha) * fade_out) as u8
+
+    let fade = (1.0 - f64::from(time_ms - object.time) / 150.0).clamp(0.52, 1.0);
+    (f64::from(base_alpha) * fade) as u8
+}
+
+fn slider_head_combo_alpha(object: &HitObject, time_ms: i32, base_alpha: u8) -> u8 {
+    let HitObjectKind::Slider { .. } = object.kind else {
+        return base_alpha;
+    };
+    if time_ms <= object.time {
+        return base_alpha;
+    }
+
+    let fade = (1.0 - f64::from(time_ms - object.time) / 70.0).clamp(0.0, 1.0);
+    (f64::from(base_alpha) * fade) as u8
+}
+
+fn slider_head_draw_position(
+    prepared_object: &PreparedHitObject,
+    object: &HitObject,
+    start_x: f64,
+    start_y: f64,
+    time_ms: i32,
+) -> (f64, f64) {
+    if time_ms <= object.time {
+        return (start_x, start_y);
+    }
+
+    slider_ball_position(prepared_object, object, time_ms).unwrap_or((start_x, start_y))
 }
 
 fn approach_progress(object_time: i32, time_ms: i32, preempt_ms: i32) -> f64 {
@@ -2994,6 +3283,7 @@ fn draw_slider_body(
     prepared_object: &PreparedHitObject,
     radius: f64,
     alpha: u8,
+    progress: SliderBodyProgress,
 ) -> bool {
     let screen_points = &prepared_object.slider_screen_points;
     if screen_points.len() < 2 {
@@ -3016,7 +3306,15 @@ fn draw_slider_body(
     );
     let inner = Color::rgba(255, 255, 255, (f64::from(alpha) * 0.06) as u8);
 
-    if !prepared_object.slider_border_pixels.is_empty()
+    let start_progress = progress.start.clamp(0.0, 1.0);
+    let end_progress = progress.end.clamp(0.0, 1.0);
+    if end_progress <= start_progress {
+        return false;
+    }
+
+    if start_progress <= 0.001
+        && end_progress >= 0.999
+        && !prepared_object.slider_border_pixels.is_empty()
         && !prepared_object.slider_body_pixels.is_empty()
         && !prepared_object.slider_tint_pixels.is_empty()
     {
@@ -3024,9 +3322,13 @@ fn draw_slider_body(
         canvas.blend_prepared_pixels(&prepared_object.slider_body_pixels, body);
         canvas.blend_prepared_pixels(&prepared_object.slider_tint_pixels, inner);
     } else {
-        canvas.stroke_polyline(screen_points, radius * 2.06, border);
-        canvas.stroke_polyline(screen_points, radius * 1.78, body);
-        canvas.stroke_polyline(screen_points, radius * 1.48, inner);
+        let visible_points = polyline_slice_points(screen_points, start_progress, end_progress);
+        if visible_points.len() < 2 {
+            return false;
+        }
+        canvas.stroke_polyline(&visible_points, radius * 2.06, border);
+        canvas.stroke_polyline(&visible_points, radius * 1.78, body);
+        canvas.stroke_polyline(&visible_points, radius * 1.48, inner);
     }
     true
 }
@@ -3104,6 +3406,7 @@ fn draw_slider_score_points(
     object: &HitObject,
     time_ms: i32,
     alpha: u8,
+    snake_progress: f64,
 ) {
     let HitObjectKind::Slider { repeat_count, .. } = object.kind else {
         return;
@@ -3119,6 +3422,9 @@ fn draw_slider_score_points(
         let path_progress = f64::from(tick_index) / f64::from(tick_count + 1);
         let tick_time = object.time + (f64::from(span) * path_progress).round() as i32;
         if time_ms < object.time {
+            if path_progress > snake_progress {
+                continue;
+            }
             let intro_alpha = ((f64::from(time_ms - (object.time - 260)) / 260.0).clamp(0.0, 1.0)
                 * f64::from(alpha)
                 * 0.58) as u8;
@@ -3166,6 +3472,18 @@ fn slider_ball_position(
     object: &HitObject,
     time_ms: i32,
 ) -> Option<(f64, f64)> {
+    let progress = slider_ball_path_progress(prepared_object, object, time_ms)?;
+    Some(point_along_polyline(
+        &prepared_object.slider_screen_points,
+        progress,
+    ))
+}
+
+fn slider_ball_path_progress(
+    prepared_object: &PreparedHitObject,
+    object: &HitObject,
+    time_ms: i32,
+) -> Option<f64> {
     let HitObjectKind::Slider { repeat_count, .. } = object.kind else {
         return None;
     };
@@ -3186,10 +3504,7 @@ fn slider_ball_position(
         progress = 1.0 - progress;
     }
 
-    Some(point_along_polyline(
-        &prepared_object.slider_screen_points,
-        progress,
-    ))
+    Some(progress)
 }
 
 fn slider_active_alpha(object: &HitObject, time_ms: i32, fade_ms: i32) -> u8 {
@@ -3290,6 +3605,90 @@ fn point_along_polyline(points: &[(f64, f64)], progress: f64) -> (f64, f64) {
     *points.last().unwrap_or(&points[0])
 }
 
+fn polyline_prefix_points(points: &[(f64, f64)], progress: f64) -> Vec<(f64, f64)> {
+    if points.len() <= 1 {
+        return points.to_vec();
+    }
+
+    let clamped_progress = progress.clamp(0.0, 1.0);
+    if clamped_progress <= 0.0 {
+        return vec![points[0]];
+    }
+    if clamped_progress >= 1.0 {
+        return points.to_vec();
+    }
+
+    let total_length: f64 = points
+        .windows(2)
+        .map(|pair| distance(pair[0], pair[1]))
+        .sum();
+    if total_length <= 0.001 {
+        return points.to_vec();
+    }
+
+    let mut prefix = vec![points[0]];
+    let mut remaining = total_length * clamped_progress;
+    for pair in points.windows(2) {
+        let segment_length = distance(pair[0], pair[1]);
+        if segment_length <= 0.001 {
+            continue;
+        }
+        if remaining >= segment_length {
+            prefix.push(pair[1]);
+            remaining -= segment_length;
+            continue;
+        }
+        let t = remaining / segment_length;
+        prefix.push((lerp(pair[0].0, pair[1].0, t), lerp(pair[0].1, pair[1].1, t)));
+        break;
+    }
+
+    prefix
+}
+
+fn polyline_slice_points(
+    points: &[(f64, f64)],
+    start_progress: f64,
+    end_progress: f64,
+) -> Vec<(f64, f64)> {
+    let start = start_progress.clamp(0.0, 1.0);
+    let end = end_progress.clamp(0.0, 1.0);
+    if end <= start || points.len() <= 1 {
+        return Vec::new();
+    }
+
+    let mut sliced = polyline_prefix_points(points, end);
+    if start <= 0.0 || sliced.len() <= 1 {
+        return sliced;
+    }
+
+    let start_point = point_along_polyline(points, start);
+    let total_length: f64 = points
+        .windows(2)
+        .map(|pair| distance(pair[0], pair[1]))
+        .sum();
+    let mut remaining = total_length * start;
+    let mut segment_index = 0usize;
+    for pair in points.windows(2) {
+        let segment_length = distance(pair[0], pair[1]);
+        if remaining <= segment_length {
+            break;
+        }
+        remaining -= segment_length;
+        segment_index += 1;
+    }
+
+    let mut output = Vec::with_capacity(sliced.len());
+    output.push(start_point);
+    for point in sliced.drain(..).skip(segment_index + 1) {
+        output.push(point);
+    }
+    if output.len() == 1 {
+        output.push(*sliced.last().unwrap_or(&start_point));
+    }
+    output
+}
+
 fn slider_points(object: &HitObject, curve: &str) -> Vec<(f64, f64)> {
     let control_points = slider_control_points(object, curve);
     if control_points.len() < 2 {
@@ -3305,7 +3704,7 @@ fn slider_points(object: &HitObject, curve: &str) -> Vec<(f64, f64)> {
 }
 
 fn slider_control_points(object: &HitObject, curve: &str) -> Vec<(f64, f64)> {
-    let mut points = vec![(f64::from(object.x), f64::from(object.y))];
+    let mut points = vec![(object.stacked_x, object.stacked_y)];
     for raw_point in curve.split('|').skip(1) {
         let Some((x, y)) = raw_point.split_once(':') else {
             continue;
