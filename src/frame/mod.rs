@@ -2973,7 +2973,12 @@ fn draw_hit_object(
                 slider_alpha,
                 slider_body_progress,
             );
-            if slider_body_progress.end >= 0.995 {
+            let tail_visible = if slider_body_progress.reverse {
+                slider_body_progress.end >= 0.995
+            } else {
+                slider_body_progress.end >= 0.995 && slider_body_progress.start < 0.995
+            };
+            if tail_visible {
                 if let Some(&(end_x, end_y)) = prepared_object.slider_screen_points.last() {
                     draw_circle_with_skin(
                         canvas,
@@ -3193,6 +3198,7 @@ fn slider_snake_progress(
 struct SliderBodyProgress {
     start: f64,
     end: f64,
+    reverse: bool,
 }
 
 fn slider_body_progress(
@@ -3203,22 +3209,37 @@ fn slider_body_progress(
     fade_in_ms: i32,
 ) -> SliderBodyProgress {
     if time_ms < object.time {
+        let snake = slider_snake_progress(object, time_ms, preempt_ms, fade_in_ms);
+        let eased = ((snake - 0.18) / 0.82).clamp(0.0, 1.0);
         return SliderBodyProgress {
             start: 0.0,
-            end: slider_snake_progress(object, time_ms, preempt_ms, fade_in_ms),
+            end: eased,
+            reverse: false,
         };
     }
 
-    let Some(current) = slider_ball_path_progress(prepared_object, object, time_ms) else {
+    let clamped_time = time_ms.min(object.end_time);
+    let Some((current, reverse)) = slider_ball_path_state(prepared_object, object, clamped_time)
+    else {
         return SliderBodyProgress {
             start: 0.0,
             end: 1.0,
+            reverse: false,
         };
     };
 
-    SliderBodyProgress {
-        start: current,
-        end: 1.0,
+    if reverse {
+        SliderBodyProgress {
+            start: 0.0,
+            end: current,
+            reverse,
+        }
+    } else {
+        SliderBodyProgress {
+            start: current,
+            end: 1.0,
+            reverse,
+        }
     }
 }
 
@@ -3228,6 +3249,9 @@ fn slider_head_alpha(object: &HitObject, time_ms: i32, base_alpha: u8) -> u8 {
     };
     if time_ms <= object.time {
         return base_alpha;
+    }
+    if time_ms > object.end_time {
+        return 0;
     }
 
     let fade = (1.0 - f64::from(time_ms - object.time) / 150.0).clamp(0.52, 1.0);
@@ -3254,6 +3278,9 @@ fn slider_head_draw_position(
     time_ms: i32,
 ) -> (f64, f64) {
     if time_ms <= object.time {
+        return (start_x, start_y);
+    }
+    if time_ms > object.end_time {
         return (start_x, start_y);
     }
 
@@ -3476,7 +3503,7 @@ fn slider_ball_position(
     object: &HitObject,
     time_ms: i32,
 ) -> Option<(f64, f64)> {
-    let progress = slider_ball_path_progress(prepared_object, object, time_ms)?;
+    let (progress, _) = slider_ball_path_state(prepared_object, object, time_ms)?;
     Some(point_along_polyline(
         &prepared_object.slider_screen_points,
         progress,
@@ -3488,6 +3515,14 @@ fn slider_ball_path_progress(
     object: &HitObject,
     time_ms: i32,
 ) -> Option<f64> {
+    slider_ball_path_state(prepared_object, object, time_ms).map(|(progress, _)| progress)
+}
+
+fn slider_ball_path_state(
+    prepared_object: &PreparedHitObject,
+    object: &HitObject,
+    time_ms: i32,
+) -> Option<(f64, bool)> {
     let HitObjectKind::Slider { repeat_count, .. } = object.kind else {
         return None;
     };
@@ -3504,11 +3539,12 @@ fn slider_ball_path_progress(
     let elapsed = (time_ms - object.time).clamp(0, span) as f64;
     let repeat_index = (elapsed / repeat_span).floor().min(f64::from(repeats - 1)) as i32;
     let mut progress = (elapsed - repeat_span * f64::from(repeat_index)) / repeat_span;
-    if repeat_index % 2 == 1 {
+    let reverse = repeat_index % 2 == 1;
+    if reverse {
         progress = 1.0 - progress;
     }
 
-    Some(progress)
+    Some((progress, reverse))
 }
 
 fn slider_active_alpha(object: &HitObject, time_ms: i32, fade_ms: i32) -> u8 {
