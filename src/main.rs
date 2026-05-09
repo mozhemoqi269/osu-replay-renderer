@@ -3,6 +3,7 @@ mod beatmap;
 mod cli;
 mod frame;
 mod hash;
+mod osu_mods;
 mod render;
 mod replay;
 mod timeline;
@@ -28,6 +29,16 @@ fn main() {
                 Ok(result) => result,
                 Err(message) => {
                     eprintln!("{}", error_json("render", &message));
+                    std::process::exit(1);
+                }
+            };
+            println!("{}", result.to_json());
+        }
+        Command::Autoplay(args) => {
+            let result = match video::render_autoplay_video(args) {
+                Ok(result) => result,
+                Err(message) => {
+                    eprintln!("{}", error_json("autoplay", &message));
                     std::process::exit(1);
                 }
             };

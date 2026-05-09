@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use crate::assets;
 use crate::beatmap::{Beatmap, parse_beatmap};
 use crate::cli::{OutputScale, RenderArgs, RenderScale};
+use crate::osu_mods::{clock_rate_from_mods, output_duration_from_gameplay};
 use crate::replay::{ReplayFrame, ReplayMetadata, parse_replay_frames, parse_replay_metadata};
 use crate::timeline::{TimelineSummary, summarize_sampled_timeline};
 use crate::video::BitrateBudget;
@@ -27,7 +28,9 @@ pub struct RenderPlan {
     pub max_size_mb: u32,
     pub audio_kbps: u32,
     pub hitsound_offset_ms: i32,
+    pub clock_rate: f64,
     pub estimated_duration_ms: Option<u32>,
+    pub estimated_output_duration_ms: Option<u32>,
     pub video_bitrate_kbps: Option<u32>,
     pub timeline_summary: TimelineSummary,
 }
@@ -48,6 +51,7 @@ impl RenderPlan {
 
         let replay_metadata = parse_replay_metadata(&args.replay)?;
         let replay_frames = parse_replay_frames(&replay_metadata)?;
+        let clock_rate = clock_rate_from_mods(replay_metadata.mods);
         let resolved_inputs = assets::resolve_inputs(
             &args.beatmap,
             &args.replay,
@@ -58,7 +62,12 @@ impl RenderPlan {
         let estimated_duration_ms = beatmap_metadata
             .last_object_end_time()
             .map(|time| time.max(0) as u32);
-        let video_bitrate_kbps = estimated_duration_ms
+        let estimated_output_duration_ms = estimated_duration_ms
+            .map(|duration_ms| output_duration_from_gameplay(duration_ms, clock_rate));
+        let bitrate_duration_ms = duration_ms
+            .map(|duration_ms| output_duration_from_gameplay(duration_ms, clock_rate))
+            .or(estimated_output_duration_ms);
+        let video_bitrate_kbps = bitrate_duration_ms
             .map(|duration_ms| BitrateBudget::new(max_size_mb, audio_kbps).video_kbps(duration_ms));
         let render_start_time = start_ms;
         let render_end_time = start_ms + duration_ms.or(estimated_duration_ms).unwrap_or(0) as i32;
@@ -84,7 +93,9 @@ impl RenderPlan {
             max_size_mb,
             audio_kbps,
             hitsound_offset_ms,
+            clock_rate,
             estimated_duration_ms,
+            estimated_output_duration_ms,
             video_bitrate_kbps,
             timeline_summary,
         })
@@ -98,6 +109,10 @@ impl RenderPlan {
             .unwrap_or_else(|| "null".to_string());
         let estimated_duration_ms = self
             .estimated_duration_ms
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "null".to_string());
+        let estimated_output_duration_ms = self
+            .estimated_output_duration_ms
             .map(|value| value.to_string())
             .unwrap_or_else(|| "null".to_string());
         let video_bitrate_kbps = self
@@ -176,7 +191,9 @@ impl RenderPlan {
                 "  \"duration_ms\": {},\n",
                 "  \"max_size_mb\": {},\n",
                 "  \"audio_kbps\": {},\n",
+                "  \"clock_rate\": {},\n",
                 "  \"estimated_duration_ms\": {},\n",
+                "  \"estimated_output_duration_ms\": {},\n",
                 "  \"video_bitrate_kbps\": {}\n",
                 "}}"
             ),
@@ -241,7 +258,9 @@ impl RenderPlan {
                 .unwrap_or_else(|| "null".to_string()),
             self.max_size_mb,
             self.audio_kbps,
+            self.clock_rate,
             estimated_duration_ms,
+            estimated_output_duration_ms,
             video_bitrate_kbps
         )
     }

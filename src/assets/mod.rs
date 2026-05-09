@@ -39,6 +39,24 @@ pub fn resolve_inputs(
     })
 }
 
+pub fn resolve_beatmap_only(beatmap: &Path, skin: Option<&Path>) -> Result<ResolvedInputs, String> {
+    let resolved_beatmap = resolve_beatmap_input_without_md5(beatmap)?;
+    let skin_dir = match skin {
+        Some(path) => Some(resolve_skin_input(path)?),
+        None => None,
+    };
+
+    Ok(ResolvedInputs {
+        beatmap_dir: resolved_beatmap
+            .parent()
+            .ok_or_else(|| "resolved beatmap has no parent directory".to_string())?
+            .to_path_buf(),
+        beatmap_path: resolved_beatmap,
+        replay_path: PathBuf::new(),
+        skin_dir,
+    })
+}
+
 fn resolve_beatmap_input(path: &Path, beatmap_md5: &str) -> Result<PathBuf, String> {
     match lowercase_extension(path).as_deref() {
         Some("osu") => {
@@ -49,6 +67,21 @@ fn resolve_beatmap_input(path: &Path, beatmap_md5: &str) -> Result<PathBuf, Stri
             let output_dir = extraction_dir("beatmaps", path)?;
             extract_zip_like(path, &output_dir)?;
             choose_osu_file_by_md5(&output_dir, beatmap_md5)
+        }
+        _ => Err(format!(
+            "unsupported beatmap input: {}. expected .osu or .osz",
+            path.display()
+        )),
+    }
+}
+
+fn resolve_beatmap_input_without_md5(path: &Path) -> Result<PathBuf, String> {
+    match lowercase_extension(path).as_deref() {
+        Some("osu") => Ok(path.to_path_buf()),
+        Some("osz") => {
+            let output_dir = extraction_dir("beatmaps", path)?;
+            extract_zip_like(path, &output_dir)?;
+            choose_first_osu_file(&output_dir)
         }
         _ => Err(format!(
             "unsupported beatmap input: {}. expected .osu or .osz",
@@ -95,6 +128,16 @@ fn choose_osu_file_by_md5(dir: &Path, beatmap_md5: &str) -> Result<PathBuf, Stri
         dir.display(),
         beatmap_md5
     ))
+}
+
+fn choose_first_osu_file(dir: &Path) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    collect_files_with_extension(dir, "osu", &mut candidates)?;
+    candidates.sort();
+    candidates
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("no .osu file found in {}", dir.display()))
 }
 
 fn validate_beatmap_md5(path: &Path, beatmap_md5: &str) -> Result<(), String> {

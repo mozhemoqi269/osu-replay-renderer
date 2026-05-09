@@ -6,12 +6,27 @@ use image::{ColorType, DynamicImage, GenericImageView, ImageFormat, ImageReader,
 
 use crate::assets;
 use crate::beatmap::{Beatmap, ComboColor, HitObject, HitObjectKind, parse_beatmap};
-use crate::cli::{FrameArgs, FrameRawBenchmarkArgs, FrameSequenceArgs, VideoPrototypeArgs};
+use crate::cli::{
+    AutoplayArgs, FrameArgs, FrameRawBenchmarkArgs, FrameSequenceArgs, VideoPrototypeArgs,
+};
+use crate::osu_mods::{
+    MOD_AUTOPILOT, MOD_AUTOPLAY, MOD_DOUBLE_TIME, MOD_EASY, MOD_FLASHLIGHT, MOD_HALF_TIME,
+    MOD_HARD_ROCK, MOD_HIDDEN, MOD_NIGHTCORE, MOD_NO_FAIL, MOD_PERFECT, MOD_RELAX, MOD_SCORE_V2,
+    MOD_SPUN_OUT, MOD_SUDDEN_DEATH, MOD_TOUCH_DEVICE, clock_rate_from_mods, display_mods,
+    gameplay_time_at, has_easy, has_flashlight, has_hard_rock, has_hidden, has_spun_out,
+};
 use crate::replay::{ReplayFrame, ReplayMetadata, parse_replay_frames, parse_replay_metadata};
 use crate::timeline::{SampledCursor, sample_cursor_at};
 
 const OSU_PLAYFIELD_WIDTH: f64 = 512.0;
 const OSU_PLAYFIELD_HEIGHT: f64 = 384.0;
+const HIT_OBJECT_FADE_OUT_MS: i32 = 140;
+const SLIDER_FADE_OUT_MS: i32 = 220;
+const SPINNER_FADE_OUT_MS: i32 = 450;
+const SLIDER_HEAD_ACTIVE_FADE_MS: i32 = 130;
+const SLIDER_COMBO_FADE_MS: i32 = 90;
+const CURSOR_TRAIL_MS: i32 = 260;
+const DRAW_CURSOR_TRAIL: bool = true;
 
 #[derive(Debug)]
 pub struct FrameResult {
@@ -39,6 +54,7 @@ pub struct FrameSequenceResult {
     pub skin: Option<PathBuf>,
     pub start_ms: i32,
     pub duration_ms: u32,
+    pub clock_rate: f64,
     pub fps: u32,
     pub width: u32,
     pub height: u32,
@@ -60,6 +76,7 @@ pub struct FrameRawBenchmarkResult {
     pub skin: Option<PathBuf>,
     pub start_ms: i32,
     pub duration_ms: u32,
+    pub clock_rate: f64,
     pub fps: u32,
     pub width: u32,
     pub height: u32,
@@ -86,6 +103,7 @@ pub(crate) struct RawFrameRenderPlan {
     active_objects: ActiveObjectTimeline,
     pub start_ms: i32,
     pub duration_ms: u32,
+    pub clock_rate: f64,
     pub fps: u32,
     pub width: u32,
     pub height: u32,
@@ -95,10 +113,20 @@ pub(crate) struct RawFrameRenderPlan {
 pub fn render_frame_from_args(args: FrameArgs) -> Result<FrameResult, String> {
     let context =
         FrameRenderContext::from_inputs(&args.beatmap, &args.replay, args.skin.as_deref())?;
-    let cursor = sample_cursor_at(&context.replay_frames, args.time_ms);
+    let cursor = sample_cursor_for_mods(
+        &context.beatmap,
+        &context.replay_frames,
+        args.time_ms,
+        context.replay_visual_timeline.mods(),
+    );
     let transform = PlayfieldTransform::new(args.width, args.height);
-    let prepared_skin_assets =
-        PreparedSkinAssets::new(&context.skin_assets, transform, context.beatmap.circle_size);
+    let prepared_skin_assets = PreparedSkinAssets::new(
+        &context.skin_assets,
+        transform,
+        context.beatmap.circle_size,
+        args.width,
+        args.height,
+    );
     let prepared_hit_objects =
         PreparedHitObjects::new(&context.beatmap, transform, args.width, args.height, false);
     let preview = render_preview_png(
@@ -129,7 +157,14 @@ pub fn render_frame_from_args(args: FrameArgs) -> Result<FrameResult, String> {
         background_loaded: preview.background_loaded,
         skin_asset_count: context.skin_assets.loaded_count(),
         cursor_trail_count: cursor
-            .map(|_| cursor_trail_count(&context.replay_frames, args.time_ms))
+            .map(|_| {
+                cursor_trail_count(
+                    &context.beatmap,
+                    &context.replay_frames,
+                    context.replay_visual_timeline.mods(),
+                    args.time_ms,
+                )
+            })
             .unwrap_or(0),
         visible_slider_body_count: preview.visible_slider_body_count,
         visible_object_count: preview.visible_object_count,
@@ -146,8 +181,13 @@ pub fn render_frame_sequence_from_args(
 
     let frame_count = target_sequence_frame_count(args.duration_ms, args.fps);
     let transform = PlayfieldTransform::new(args.width, args.height);
-    let prepared_skin_assets =
-        PreparedSkinAssets::new(&context.skin_assets, transform, context.beatmap.circle_size);
+    let prepared_skin_assets = PreparedSkinAssets::new(
+        &context.skin_assets,
+        transform,
+        context.beatmap.circle_size,
+        args.width,
+        args.height,
+    );
     let prepared_hit_objects =
         PreparedHitObjects::new(&context.beatmap, transform, args.width, args.height, true);
     let (base_canvas, base_background_loaded) =
@@ -161,10 +201,20 @@ pub fn render_frame_sequence_from_args(
         &context.beatmap.hit_objects,
         approach_preempt_ms(context.beatmap.approach_rate),
     );
+    let clock_rate = clock_rate_from_mods(context.replay_visual_timeline.mods());
 
     for frame_index in 0..frame_count {
-        let time_ms = args.start_ms + frame_time_ms(frame_index, args.fps);
-        let cursor = sample_cursor_at(&context.replay_frames, time_ms);
+        let time_ms = gameplay_time_at(
+            args.start_ms,
+            frame_time_ms(frame_index, args.fps),
+            clock_rate,
+        );
+        let cursor = sample_cursor_for_mods(
+            &context.beatmap,
+            &context.replay_frames,
+            time_ms,
+            context.replay_visual_timeline.mods(),
+        );
         let active_indices = active_objects.update(&context.beatmap.hit_objects, time_ms);
         total_active_object_count += active_indices.len();
         let output = args.output_dir.join(format!("frame-{frame_index:06}.png"));
@@ -203,6 +253,7 @@ pub fn render_frame_sequence_from_args(
         skin: context.skin_dir,
         start_ms: args.start_ms,
         duration_ms: args.duration_ms,
+        clock_rate,
         fps: args.fps,
         width: args.width,
         height: args.height,
@@ -225,8 +276,13 @@ pub fn benchmark_raw_frames_from_args(
         FrameRenderContext::from_inputs(&args.beatmap, &args.replay, args.skin.as_deref())?;
     let frame_count = target_sequence_frame_count(args.duration_ms, args.fps);
     let transform = PlayfieldTransform::new(args.width, args.height);
-    let prepared_skin_assets =
-        PreparedSkinAssets::new(&context.skin_assets, transform, context.beatmap.circle_size);
+    let prepared_skin_assets = PreparedSkinAssets::new(
+        &context.skin_assets,
+        transform,
+        context.beatmap.circle_size,
+        args.width,
+        args.height,
+    );
     let prepared_hit_objects =
         PreparedHitObjects::new(&context.beatmap, transform, args.width, args.height, true);
     let (base_canvas, background_loaded) =
@@ -241,11 +297,21 @@ pub fn benchmark_raw_frames_from_args(
         &context.beatmap.hit_objects,
         approach_preempt_ms(context.beatmap.approach_rate),
     );
+    let clock_rate = clock_rate_from_mods(context.replay_visual_timeline.mods());
     let mut frame_canvas = base_canvas.clone();
 
     for frame_index in 0..frame_count {
-        let time_ms = args.start_ms + frame_time_ms(frame_index, args.fps);
-        let cursor = sample_cursor_at(&context.replay_frames, time_ms);
+        let time_ms = gameplay_time_at(
+            args.start_ms,
+            frame_time_ms(frame_index, args.fps),
+            clock_rate,
+        );
+        let cursor = sample_cursor_for_mods(
+            &context.beatmap,
+            &context.replay_frames,
+            time_ms,
+            context.replay_visual_timeline.mods(),
+        );
         let active_indices = active_objects.update(&context.beatmap.hit_objects, time_ms);
         total_active_object_count += active_indices.len();
         let preview = render_preview_canvas_into(
@@ -282,6 +348,7 @@ pub fn benchmark_raw_frames_from_args(
         skin: context.skin_dir,
         start_ms: args.start_ms,
         duration_ms: args.duration_ms,
+        clock_rate,
         fps: args.fps,
         width: args.width,
         height: args.height,
@@ -311,6 +378,27 @@ pub(crate) fn raw_frame_plan_from_video_args(
         args.fps,
         args.render_width,
         args.render_height,
+    )
+}
+
+pub(crate) fn raw_frame_plan_from_autoplay_args(
+    args: &AutoplayArgs,
+    duration_ms: u32,
+    render_width: u32,
+    render_height: u32,
+) -> Result<RawFrameRenderPlan, String> {
+    let context = FrameRenderContext::from_autoplay_inputs(
+        &args.beatmap,
+        args.skin.as_deref(),
+        args.mods | MOD_AUTOPLAY,
+    )?;
+    RawFrameRenderPlan::new(
+        context,
+        args.start_ms,
+        duration_ms,
+        args.fps,
+        render_width,
+        render_height,
     )
 }
 
@@ -385,6 +473,7 @@ impl FrameSequenceResult {
                 "  \"skin\": {},\n",
                 "  \"start_ms\": {},\n",
                 "  \"duration_ms\": {},\n",
+                "  \"clock_rate\": {},\n",
                 "  \"fps\": {},\n",
                 "  \"width\": {},\n",
                 "  \"height\": {},\n",
@@ -405,6 +494,7 @@ impl FrameSequenceResult {
             skin,
             self.start_ms,
             self.duration_ms,
+            self.clock_rate,
             self.fps,
             self.width,
             self.height,
@@ -437,6 +527,7 @@ impl FrameRawBenchmarkResult {
                 "  \"skin\": {},\n",
                 "  \"start_ms\": {},\n",
                 "  \"duration_ms\": {},\n",
+                "  \"clock_rate\": {},\n",
                 "  \"fps\": {},\n",
                 "  \"width\": {},\n",
                 "  \"height\": {},\n",
@@ -458,6 +549,7 @@ impl FrameRawBenchmarkResult {
             skin,
             self.start_ms,
             self.duration_ms,
+            self.clock_rate,
             self.fps,
             self.width,
             self.height,
@@ -498,9 +590,15 @@ impl RawFrameRenderPlan {
         height: u32,
     ) -> Result<Self, String> {
         let frame_count = target_sequence_frame_count(duration_ms, fps);
+        let clock_rate = clock_rate_from_mods(context.replay_visual_timeline.mods());
         let transform = PlayfieldTransform::new(width, height);
-        let prepared_skin_assets =
-            PreparedSkinAssets::new(&context.skin_assets, transform, context.beatmap.circle_size);
+        let prepared_skin_assets = PreparedSkinAssets::new(
+            &context.skin_assets,
+            transform,
+            context.beatmap.circle_size,
+            width,
+            height,
+        );
         let prepared_hit_objects =
             PreparedHitObjects::new(&context.beatmap, transform, width, height, true);
         let (base_canvas, background_loaded) =
@@ -521,6 +619,7 @@ impl RawFrameRenderPlan {
             active_objects,
             start_ms,
             duration_ms,
+            clock_rate,
             fps,
             width,
             height,
@@ -546,8 +645,17 @@ impl RawFrameRenderPlan {
     }
 
     fn render_frame_canvas(&mut self, frame_index: u32) {
-        let time_ms = self.start_ms + frame_time_ms(frame_index, self.fps);
-        let cursor = sample_cursor_at(&self.context.replay_frames, time_ms);
+        let time_ms = gameplay_time_at(
+            self.start_ms,
+            frame_time_ms(frame_index, self.fps),
+            self.clock_rate,
+        );
+        let cursor = sample_cursor_for_mods(
+            &self.context.beatmap,
+            &self.context.replay_frames,
+            time_ms,
+            self.context.replay_visual_timeline.mods(),
+        );
         let active_indices = self
             .active_objects
             .update(&self.context.beatmap.hit_objects, time_ms);
@@ -575,6 +683,10 @@ impl RawFrameRenderPlan {
 
     pub(crate) fn replay_frames(&self) -> &[ReplayFrame] {
         &self.context.replay_frames
+    }
+
+    pub(crate) fn clock_rate(&self) -> f64 {
+        self.clock_rate
     }
 
     pub(crate) fn skin_dir(&self) -> Option<&Path> {
@@ -637,10 +749,77 @@ impl FrameRenderContext {
             skin_assets,
         })
     }
+
+    fn from_autoplay_inputs(
+        beatmap: &Path,
+        skin: Option<&Path>,
+        mods: i32,
+    ) -> Result<Self, String> {
+        let resolved_inputs = assets::resolve_beatmap_only(beatmap, skin)?;
+        let beatmap = apply_gameplay_mods(parse_beatmap(&resolved_inputs.beatmap_path)?, mods);
+        let replay_metadata = autoplay_replay_metadata(&beatmap, mods);
+        let replay_frames = Vec::new();
+        let replay_visual_timeline =
+            ReplayVisualTimeline::new(&beatmap, &replay_metadata, &replay_frames);
+        let background_path = resolve_background_path(&resolved_inputs.beatmap_dir, &beatmap);
+        let background_image = background_path
+            .as_deref()
+            .and_then(|path| load_background(path).ok());
+        let skin_assets = resolved_inputs
+            .skin_dir
+            .as_deref()
+            .map(load_skin_assets)
+            .unwrap_or_default();
+
+        Ok(Self {
+            beatmap_path: resolved_inputs.beatmap_path,
+            beatmap_dir: resolved_inputs.beatmap_dir,
+            skin_dir: resolved_inputs.skin_dir,
+            beatmap,
+            replay_visual_timeline,
+            replay_frames,
+            background_path,
+            background_image,
+            skin_assets,
+        })
+    }
+}
+
+fn autoplay_replay_metadata(beatmap: &Beatmap, mods: i32) -> ReplayMetadata {
+    let object_count = beatmap.hit_objects.len().min(usize::from(u16::MAX)) as u16;
+    ReplayMetadata {
+        game_mode: 0,
+        game_version: 0,
+        beatmap_md5: String::new(),
+        player_name: "auto-play".to_string(),
+        replay_md5: String::new(),
+        count_300: object_count,
+        count_100: 0,
+        count_50: 0,
+        count_geki: 0,
+        count_katu: 0,
+        count_miss: 0,
+        score: 1_000_000,
+        max_combo: object_count,
+        perfect: true,
+        mods,
+        life_bar_graph: String::new(),
+        timestamp: 0,
+        replay_data_length: 0,
+        replay_data: Vec::new(),
+    }
 }
 
 fn apply_gameplay_mods(mut beatmap: Beatmap, mods: i32) -> Beatmap {
+    if has_easy(mods) {
+        beatmap.hp_drain_rate *= 0.5;
+        beatmap.circle_size *= 0.5;
+        beatmap.overall_difficulty *= 0.5;
+        beatmap.approach_rate *= 0.5;
+    }
+
     if has_hard_rock(mods) {
+        beatmap.hp_drain_rate = (beatmap.hp_drain_rate * 1.4).min(10.0);
         beatmap.circle_size = (beatmap.circle_size * 1.3).min(10.0);
         beatmap.overall_difficulty = (beatmap.overall_difficulty * 1.4).min(10.0);
         beatmap.approach_rate = (beatmap.approach_rate * 1.4).min(10.0);
@@ -1223,19 +1402,24 @@ fn draw_preview_canvas(
     let transform = PlayfieldTransform::new(width, height);
     let mods = replay_visual_timeline.mods();
 
-    draw_follow_points(
-        canvas,
-        beatmap,
-        active_indices,
-        prepared_hit_objects,
-        skin_assets,
-        time_ms,
-    );
+    if !has_hidden(mods) {
+        draw_follow_points(
+            canvas,
+            beatmap,
+            active_indices,
+            prepared_hit_objects,
+            skin_assets,
+            time_ms,
+        );
+    }
 
     let mut visible_object_count = 0;
     let mut visible_slider_body_count = 0;
     for &object_index in active_indices {
         let object = &beatmap.hit_objects[object_index];
+        if !should_draw_hit_object(object, time_ms, mods) {
+            continue;
+        }
         let prepared_object = &prepared_hit_objects.objects[object_index];
         let result = draw_hit_object(
             canvas,
@@ -1256,10 +1440,20 @@ fn draw_preview_canvas(
     }
 
     if let Some(cursor) = cursor {
-        if let Some(cursor_trail) = cursor_trail {
-            draw_prepared_cursor_trail(canvas, cursor_trail);
-        } else {
-            draw_cursor_trail(canvas, transform, skin_assets, replay_frames, time_ms);
+        if DRAW_CURSOR_TRAIL && should_draw_cursor_trail(beatmap, time_ms, mods) {
+            if let Some(cursor_trail) = cursor_trail {
+                draw_prepared_cursor_trail(canvas, cursor_trail);
+            } else {
+                draw_cursor_trail(
+                    canvas,
+                    transform,
+                    skin_assets,
+                    beatmap,
+                    replay_frames,
+                    mods,
+                    time_ms,
+                );
+            }
         }
         let (x, y) = transform.map(cursor.x, cursor.y);
         if !draw_cursor_asset(canvas, skin_assets, x, y) {
@@ -1275,6 +1469,15 @@ fn draw_preview_canvas(
         beatmap,
         skin_assets,
         time_ms,
+        mods,
+    );
+    draw_flashlight_overlay(
+        canvas,
+        transform,
+        cursor,
+        replay_visual_timeline,
+        time_ms,
+        mods,
     );
     draw_hud(
         canvas,
@@ -1297,15 +1500,22 @@ fn draw_cursor_trail(
     canvas: &mut Canvas,
     transform: PlayfieldTransform,
     skin_assets: &PreparedSkinAssets,
+    beatmap: &Beatmap,
     replay_frames: &[ReplayFrame],
+    mods: i32,
     time_ms: i32,
 ) {
-    let start_time = (time_ms - 260).max(0);
+    let start_time = (time_ms - CURSOR_TRAIL_MS).max(0);
     let point_count = (((time_ms - start_time) / 20) + 1).max(1) as usize;
     let mut sample_time = start_time;
     let mut index = 0_usize;
     while sample_time <= time_ms {
-        let Some(point) = sample_cursor_at(replay_frames, sample_time) else {
+        if !should_draw_cursor_trail_sample(beatmap, sample_time, mods) {
+            sample_time += 20;
+            index += 1;
+            continue;
+        }
+        let Some(point) = sample_cursor_for_mods(beatmap, replay_frames, sample_time, mods) else {
             sample_time += 20;
             index += 1;
             continue;
@@ -1404,6 +1614,180 @@ fn object_exit_point(prepared_object: &PreparedHitObject, object: &HitObject) ->
     }
 }
 
+fn sample_cursor_for_mods(
+    beatmap: &Beatmap,
+    replay_frames: &[ReplayFrame],
+    time_ms: i32,
+    mods: i32,
+) -> Option<SampledCursor> {
+    let base = sample_cursor_at(replay_frames, time_ms);
+    if has_spun_out(mods)
+        && let Some(spinner) = active_spinner_at(&beatmap.hit_objects, time_ms)
+    {
+        return Some(spun_out_cursor(spinner, time_ms, base));
+    }
+    if mods & (MOD_AUTOPLAY | MOD_AUTOPILOT) != 0
+        && let Some(cursor) = auto_cursor_at(beatmap, time_ms, mods, base)
+    {
+        return Some(cursor);
+    }
+    base
+}
+
+fn active_spinner_at(hit_objects: &[HitObject], time_ms: i32) -> Option<&HitObject> {
+    hit_objects.iter().find(|object| {
+        matches!(object.kind, HitObjectKind::Spinner)
+            && object.time <= time_ms
+            && time_ms <= object.end_time
+    })
+}
+
+fn spun_out_cursor(
+    spinner: &HitObject,
+    time_ms: i32,
+    base: Option<SampledCursor>,
+) -> SampledCursor {
+    let elapsed_ms = time_ms.saturating_sub(spinner.time).max(0);
+    let angle = f64::from(elapsed_ms) / 360.0 * std::f64::consts::TAU;
+    let radius = 96.0;
+    SampledCursor {
+        x: OSU_PLAYFIELD_WIDTH / 2.0 + angle.cos() * radius,
+        y: OSU_PLAYFIELD_HEIGHT / 2.0 + angle.sin() * radius,
+        keys: base.map(|cursor| cursor.keys).unwrap_or(0),
+    }
+}
+
+fn auto_cursor_at(
+    beatmap: &Beatmap,
+    time_ms: i32,
+    mods: i32,
+    base: Option<SampledCursor>,
+) -> Option<SampledCursor> {
+    if beatmap.hit_objects.is_empty() {
+        return base;
+    }
+
+    let next_index = beatmap
+        .hit_objects
+        .partition_point(|object| object.time <= time_ms);
+    if next_index > 0 {
+        let current = &beatmap.hit_objects[next_index - 1];
+        if time_ms <= current.end_time {
+            let (x, y) = object_cursor_position(current, time_ms);
+            return Some(SampledCursor {
+                x,
+                y,
+                keys: auto_cursor_keys(beatmap, time_ms, mods, base),
+            });
+        }
+    }
+
+    let next = beatmap
+        .hit_objects
+        .get(next_index)
+        .or_else(|| beatmap.hit_objects.last())?;
+    let (target_x, target_y) = object_cursor_position(next, next.time);
+    if next_index == 0 {
+        return Some(SampledCursor {
+            x: target_x,
+            y: target_y,
+            keys: auto_cursor_keys(beatmap, time_ms, mods, base),
+        });
+    }
+
+    let previous = &beatmap.hit_objects[next_index - 1];
+    let (start_x, start_y) = object_cursor_position(previous, previous.end_time);
+    let start_time = previous.end_time;
+    let travel_ms = (next.time - start_time).max(1);
+    let progress = (f64::from(time_ms - start_time) / f64::from(travel_ms)).clamp(0.0, 1.0);
+    let smooth = progress * progress * (3.0 - 2.0 * progress);
+    Some(SampledCursor {
+        x: lerp(start_x, target_x, smooth),
+        y: lerp(start_y, target_y, smooth),
+        keys: auto_cursor_keys(beatmap, time_ms, mods, base),
+    })
+}
+
+fn object_cursor_position(object: &HitObject, time_ms: i32) -> (f64, f64) {
+    match &object.kind {
+        HitObjectKind::Slider {
+            curve,
+            repeat_count,
+            ..
+        } => {
+            let points = slider_points(object, curve);
+            if points.len() < 2 || time_ms <= object.time {
+                return (object.stacked_x, object.stacked_y);
+            }
+            let span = (object.end_time - object.time).max(1);
+            let repeats = (*repeat_count).max(1);
+            let repeat_span = span as f64 / f64::from(repeats);
+            let elapsed = (time_ms - object.time).clamp(0, span) as f64;
+            let repeat_index = (elapsed / repeat_span).floor().min(f64::from(repeats - 1)) as i32;
+            let mut progress = (elapsed - repeat_span * f64::from(repeat_index)) / repeat_span;
+            if repeat_index % 2 == 1 {
+                progress = 1.0 - progress;
+            }
+            point_along_polyline(&points, progress)
+        }
+        HitObjectKind::Spinner => {
+            let cursor = spun_out_cursor(object, time_ms, None);
+            (cursor.x, cursor.y)
+        }
+        HitObjectKind::Circle | HitObjectKind::Hold | HitObjectKind::Unknown => {
+            (object.stacked_x, object.stacked_y)
+        }
+    }
+}
+
+fn auto_cursor_keys(
+    beatmap: &Beatmap,
+    time_ms: i32,
+    mods: i32,
+    base: Option<SampledCursor>,
+) -> i32 {
+    if mods & MOD_AUTOPLAY == 0 {
+        return base.map(|cursor| cursor.keys).unwrap_or(0);
+    }
+
+    let active = beatmap.hit_objects.iter().any(|object| match object.kind {
+        HitObjectKind::Circle | HitObjectKind::Unknown => (time_ms - object.time).abs() <= 35,
+        HitObjectKind::Slider { .. } | HitObjectKind::Spinner | HitObjectKind::Hold => {
+            object.time <= time_ms && time_ms <= object.end_time
+        }
+    });
+    if active { 1 } else { 0 }
+}
+
+fn draw_flashlight_overlay(
+    canvas: &mut Canvas,
+    transform: PlayfieldTransform,
+    cursor: Option<SampledCursor>,
+    replay_visual_timeline: &ReplayVisualTimeline,
+    time_ms: i32,
+    mods: i32,
+) {
+    if !has_flashlight(mods) {
+        return;
+    }
+
+    let center = cursor
+        .map(|cursor| transform.map(cursor.x, cursor.y))
+        .unwrap_or_else(|| transform.map(OSU_PLAYFIELD_WIDTH / 2.0, OSU_PLAYFIELD_HEIGHT / 2.0));
+    let combo = replay_visual_timeline.state_at(time_ms).combo;
+    let radius = flashlight_radius(combo) * transform.scale;
+    let softness = 62.0 * transform.scale;
+    canvas.darken_outside_soft_circle(center.0, center.1, radius, radius + softness, 0.12);
+}
+
+fn flashlight_radius(combo: u32) -> f64 {
+    match combo {
+        200.. => 86.0,
+        100.. => 106.0,
+        _ => 128.0,
+    }
+}
+
 fn draw_hud(
     canvas: &mut Canvas,
     replay_visual_timeline: &ReplayVisualTimeline,
@@ -1414,13 +1798,16 @@ fn draw_hud(
     height: u32,
 ) {
     let state = replay_visual_timeline.state_at(time_ms);
+    let hud_scale = hud_scale(width, height);
+    let margin = 22.0 * hud_scale;
     draw_score_text(
         canvas,
         skin_assets,
         &format!("{:08}", state.score),
-        width as f64 - 22.0,
-        22.0,
+        width as f64 - margin,
+        margin,
         TextAlign::Right,
+        hud_scale,
         255,
     );
 
@@ -1428,54 +1815,59 @@ fn draw_hud(
         canvas,
         skin_assets,
         &format!("{:05.2}%", state.accuracy),
-        width as f64 - 22.0,
-        58.0,
+        width as f64 - margin,
+        58.0 * hud_scale,
         TextAlign::Right,
+        hud_scale,
         220,
     );
+    let player_text_scale = pixel_text_scale(3, hud_scale);
     draw_pixel_text(
         canvas,
         &replay_visual_timeline.player_name,
-        width as f64 - 22.0,
-        120.0,
+        width as f64 - margin,
+        120.0 * hud_scale,
         TextAlign::Right,
-        3,
+        player_text_scale,
         Color::rgba(0, 0, 0, 120),
     );
     draw_pixel_text(
         canvas,
         &replay_visual_timeline.player_name,
-        width as f64 - 24.0,
-        118.0,
+        width as f64 - 24.0 * hud_scale,
+        118.0 * hud_scale,
         TextAlign::Right,
-        3,
+        player_text_scale,
         Color::rgba(235, 235, 235, 205),
     );
     draw_mod_icons(
         canvas,
         skin_assets,
         replay_visual_timeline.mods,
-        width as f64 - 22.0,
-        158.0,
+        width as f64 - margin,
+        158.0 * hud_scale,
+        hud_scale,
     );
 
     draw_score_text(
         canvas,
         skin_assets,
         &format!("{}x", state.combo),
-        24.0,
-        height as f64 - 70.0,
+        24.0 * hud_scale,
+        height as f64 - 70.0 * hud_scale,
         TextAlign::Left,
+        hud_scale,
         235,
     );
 
-    draw_scorebar(canvas, skin_assets, state.health, width);
+    draw_scorebar(canvas, skin_assets, state.health, width, hud_scale);
     draw_key_overlay(
         canvas,
         skin_assets,
         cursor.map(|cursor| cursor.keys).unwrap_or(0),
         width,
         height,
+        hud_scale,
     );
 }
 
@@ -1485,6 +1877,7 @@ fn draw_mod_icons(
     mods: i32,
     right_x: f64,
     y: f64,
+    hud_scale: f64,
 ) {
     let mods = std::env::var("OSU_RENDER_DEBUG_MODS")
         .ok()
@@ -1495,22 +1888,18 @@ fn draw_mod_icons(
         return;
     }
 
-    let spacing = 46.0;
+    let spacing = 46.0 * hud_scale;
     let total_width = spacing * active_mods.len().saturating_sub(1) as f64;
     let mut x = right_x - total_width;
     for icon in active_mods {
-        draw_mod_badge_background(canvas, x, y, icon.color.with_alpha(218), 0.46);
-        draw_mod_text_badge(canvas, icon.acronym, x, y - 7.0);
+        draw_mod_badge_background(canvas, x, y, icon.color.with_alpha(218), 0.46 * hud_scale);
+        draw_mod_text_badge(canvas, icon.acronym, x, y - 7.0 * hud_scale, hud_scale);
         x += spacing;
     }
 }
 
 fn active_mod_icons<'a>(skin_assets: &'a PreparedSkinAssets, mods: i32) -> Vec<&'a ModIconAsset> {
-    let normalized_mods = if mods & (1 << 9) != 0 {
-        mods & !(1 << 6)
-    } else {
-        mods
-    };
+    let normalized_mods = display_mods(mods);
     skin_assets
         .mod_icons
         .iter()
@@ -1518,14 +1907,14 @@ fn active_mod_icons<'a>(skin_assets: &'a PreparedSkinAssets, mods: i32) -> Vec<&
         .collect()
 }
 
-fn draw_mod_text_badge(canvas: &mut Canvas, acronym: &str, x: f64, y: f64) {
+fn draw_mod_text_badge(canvas: &mut Canvas, acronym: &str, x: f64, y: f64, hud_scale: f64) {
     draw_pixel_text(
         canvas,
         acronym,
         x,
         y,
         TextAlign::Center,
-        3,
+        pixel_text_scale(3, hud_scale),
         Color::rgba(255, 255, 255, 238),
     );
 }
@@ -1578,6 +1967,7 @@ fn draw_score_text(
     x: f64,
     y: f64,
     align: TextAlign,
+    hud_scale: f64,
     alpha: u8,
 ) {
     let glyphs: Vec<Option<&RgbaImage>> = text
@@ -1586,7 +1976,11 @@ fn draw_score_text(
         .collect();
     let width: f64 = glyphs
         .iter()
-        .map(|glyph| glyph.map(|image| image.width() as f64).unwrap_or(16.0))
+        .map(|glyph| {
+            glyph
+                .map(|image| image.width() as f64)
+                .unwrap_or(16.0 * hud_scale)
+        })
         .sum();
     let mut draw_x = match align {
         TextAlign::Left => x,
@@ -1598,7 +1992,7 @@ fn draw_score_text(
             canvas.draw_image_top_left(image, draw_x, y, alpha);
             draw_x += image.width() as f64;
         } else {
-            draw_x += 16.0;
+            draw_x += 16.0 * hud_scale;
         }
     }
 }
@@ -1646,6 +2040,10 @@ fn pixel_text_width(text: &str, scale: i32) -> i32 {
     } else {
         (glyph_count * 6 - 1) * scale
     }
+}
+
+fn pixel_text_scale(base_scale: i32, hud_scale: f64) -> i32 {
+    (f64::from(base_scale) * hud_scale).round().max(1.0) as i32
 }
 
 fn draw_pixel_char(canvas: &mut Canvas, ch: char, x: i32, y: i32, scale: i32, color: Color) {
@@ -1798,27 +2196,35 @@ fn pixel_glyph(ch: char) -> [&'static str; 7] {
     }
 }
 
-fn draw_scorebar(canvas: &mut Canvas, skin_assets: &PreparedSkinAssets, progress: f64, width: u32) {
-    let x = 18.0;
-    let y = 18.0;
-    let hud_width = (width as f64 * 0.24).clamp(220.0, 420.0);
+fn draw_scorebar(
+    canvas: &mut Canvas,
+    skin_assets: &PreparedSkinAssets,
+    progress: f64,
+    width: u32,
+    hud_scale: f64,
+) {
+    let x = 18.0 * hud_scale;
+    let y = 18.0 * hud_scale;
+    let hud_width = (width as f64 * 0.24).clamp(220.0 * hud_scale, 420.0 * hud_scale);
+    let background_height = (12.0 * hud_scale).round().max(1.0) as i32;
     canvas.fill_rect(
         x as i32,
         y as i32,
         hud_width as i32,
-        12,
+        background_height,
         Color::rgba(0, 0, 0, 125),
     );
 
-    let bar_width = (hud_width * (1.0 - progress * 0.15)).max(80.0);
+    let bar_width = (hud_width * (1.0 - progress * 0.15)).max(80.0 * hud_scale);
+    let bar_height = 8.0 * hud_scale;
     if let Some(colour) = skin_assets.scorebar_colour.as_ref() {
-        canvas.draw_image_top_left_scaled(colour, x, y, bar_width, 12.0, 220);
+        canvas.draw_image_top_left_scaled(colour, x, y, bar_width, 12.0 * hud_scale, 220);
     } else {
         canvas.fill_rect(
             x as i32,
             y as i32,
             bar_width as i32,
-            8,
+            bar_height.round().max(1.0) as i32,
             Color::rgba(115, 255, 125, 220),
         );
     }
@@ -1830,28 +2236,29 @@ fn draw_key_overlay(
     keys: i32,
     width: u32,
     height: u32,
+    hud_scale: f64,
 ) {
     let key_states = [
         keys & 1 != 0 || keys & 4 != 0,
         keys & 2 != 0 || keys & 8 != 0,
     ];
-    let start_x = width as f64 - 250.0;
-    let y = height as f64 - 92.0;
+    let start_x = width as f64 - 250.0 * hud_scale;
+    let y = height as f64 - 92.0 * hud_scale;
     for (index, pressed) in key_states.iter().enumerate() {
-        let x = start_x + index as f64 * 112.0;
+        let x = start_x + index as f64 * 112.0 * hud_scale;
         canvas.fill_rect(
-            (x - 48.0) as i32,
-            (y - 28.0) as i32,
-            96,
-            56,
+            (x - 48.0 * hud_scale) as i32,
+            (y - 28.0 * hud_scale) as i32,
+            (96.0 * hud_scale).round().max(1.0) as i32,
+            (56.0 * hud_scale).round().max(1.0) as i32,
             Color::rgba(0, 0, 0, 135),
         );
         canvas.stroke_rect(
-            (x - 48.0) as i32,
-            (y - 28.0) as i32,
-            96,
-            56,
-            2,
+            (x - 48.0 * hud_scale) as i32,
+            (y - 28.0 * hud_scale) as i32,
+            (96.0 * hud_scale).round().max(1.0) as i32,
+            (56.0 * hud_scale).round().max(1.0) as i32,
+            (2.0 * hud_scale).round().max(1.0) as i32,
             if *pressed {
                 Color::rgba(255, 230, 125, 210)
             } else {
@@ -1862,10 +2269,10 @@ fn draw_key_overlay(
             canvas.draw_centered_image_native(key, x, y, if *pressed { 255 } else { 135 });
         } else {
             canvas.fill_rect(
-                (x - 36.0) as i32,
-                (y - 20.0) as i32,
-                72,
-                40,
+                (x - 36.0 * hud_scale) as i32,
+                (y - 20.0 * hud_scale) as i32,
+                (72.0 * hud_scale).round().max(1.0) as i32,
+                (40.0 * hud_scale).round().max(1.0) as i32,
                 if *pressed {
                     Color::rgba(255, 255, 255, 210)
                 } else {
@@ -1883,6 +2290,7 @@ fn draw_hit_bursts(
     beatmap: &Beatmap,
     skin_assets: &PreparedSkinAssets,
     time_ms: i32,
+    mods: i32,
 ) {
     for judgement in replay_visual_timeline.recent_judgements(time_ms, 800) {
         let lifetime_ms = judgement_visibility_ms(judgement.result);
@@ -1900,6 +2308,9 @@ fn draw_hit_bursts(
         let Some(object) = beatmap.hit_objects.get(judgement.object_index) else {
             continue;
         };
+        if has_hidden(mods) && matches!(object.kind, HitObjectKind::Slider { .. }) {
+            continue;
+        }
         let (anchor_x, anchor_y) = judgement_anchor(prepared, object, judgement.result);
         if judgement.result != JudgementResult::Miss {
             draw_hit_lighting(canvas, anchor_x, anchor_y, judgement.result, age);
@@ -2024,12 +2435,33 @@ fn draw_prepared_cursor_trail(canvas: &mut Canvas, points: &[PreparedCursorTrail
     }
 }
 
-fn cursor_trail_points(replay_frames: &[ReplayFrame], time_ms: i32) -> Vec<SampledCursor> {
-    let start_time = (time_ms - 260).max(0);
+fn should_draw_cursor_trail_sample(beatmap: &Beatmap, sample_time_ms: i32, mods: i32) -> bool {
+    let _ = (beatmap, sample_time_ms, mods);
+    true
+}
+
+fn should_draw_cursor_trail(beatmap: &Beatmap, time_ms: i32, mods: i32) -> bool {
+    let _ = (beatmap, time_ms, mods);
+    true
+}
+
+fn cursor_trail_points(
+    beatmap: &Beatmap,
+    replay_frames: &[ReplayFrame],
+    mods: i32,
+    time_ms: i32,
+) -> Vec<SampledCursor> {
+    if !should_draw_cursor_trail(beatmap, time_ms, mods) {
+        return Vec::new();
+    }
+
+    let start_time = (time_ms - CURSOR_TRAIL_MS).max(0);
     let mut points = Vec::new();
     let mut sample_time = start_time;
     while sample_time <= time_ms {
-        if let Some(point) = sample_cursor_at(replay_frames, sample_time) {
+        if should_draw_cursor_trail_sample(beatmap, sample_time, mods)
+            && let Some(point) = sample_cursor_for_mods(beatmap, replay_frames, sample_time, mods)
+        {
             points.push(point);
         }
         sample_time += 20;
@@ -2037,8 +2469,13 @@ fn cursor_trail_points(replay_frames: &[ReplayFrame], time_ms: i32) -> Vec<Sampl
     points
 }
 
-fn cursor_trail_count(replay_frames: &[ReplayFrame], time_ms: i32) -> usize {
-    cursor_trail_points(replay_frames, time_ms).len()
+fn cursor_trail_count(
+    beatmap: &Beatmap,
+    replay_frames: &[ReplayFrame],
+    mods: i32,
+    time_ms: i32,
+) -> usize {
+    cursor_trail_points(beatmap, replay_frames, mods, time_ms).len()
 }
 
 #[derive(Debug)]
@@ -2124,6 +2561,16 @@ fn frame_time_ms(frame_index: u32, fps: u32) -> i32 {
     ((u64::from(frame_index) * 1000) / u64::from(fps)) as i32
 }
 
+fn hud_scale(width: u32, height: u32) -> f64 {
+    (f64::from(width) / 1920.0)
+        .min(f64::from(height) / 1080.0)
+        .max(0.1)
+}
+
+fn scaled_width(base_width: f64, scale: f64) -> u32 {
+    (base_width * scale).round().max(1.0) as u32
+}
+
 fn average_count(total: usize, frame_count: u32) -> f64 {
     if frame_count == 0 {
         0.0
@@ -2171,7 +2618,7 @@ struct SkinAssets {
     follow_point: Option<RgbaImage>,
     mod_icons: Vec<ModIconAsset>,
     slider_border: ComboColor,
-    slider_track_override: ComboColor,
+    slider_track_override: Option<ComboColor>,
     default_digits: Vec<Option<RgbaImage>>,
     score_digits: Vec<Option<RgbaImage>>,
     score_x: Option<RgbaImage>,
@@ -2204,11 +2651,7 @@ impl Default for SkinAssets {
                 g: 255,
                 b: 255,
             },
-            slider_track_override: ComboColor {
-                r: 18,
-                g: 20,
-                b: 24,
-            },
+            slider_track_override: None,
             default_digits: Vec::new(),
             score_digits: Vec::new(),
             score_x: None,
@@ -2297,11 +2740,7 @@ fn load_skin_assets(skin_dir: &Path) -> SkinAssets {
             g: 255,
             b: 255,
         }),
-        slider_track_override: skin_ini.slider_track_override.unwrap_or(ComboColor {
-            r: 18,
-            g: 20,
-            b: 24,
-        }),
+        slider_track_override: skin_ini.slider_track_override,
         default_digits: load_default_digits(skin_dir),
         score_digits: load_score_digits(skin_dir),
         score_x: load_first_skin_image(skin_dir, &["score-x@2x.png", "score-x.png"]),
@@ -2399,7 +2838,10 @@ struct SkinIni {
 }
 
 fn parse_skin_ini(skin_dir: &Path) -> SkinIni {
-    let Ok(content) = fs::read_to_string(skin_dir.join("skin.ini")) else {
+    let Some(path) = find_skin_ini(skin_dir) else {
+        return SkinIni::default();
+    };
+    let Ok(content) = fs::read_to_string(path) else {
         return SkinIni::default();
     };
     let mut ini = SkinIni::default();
@@ -2415,6 +2857,13 @@ fn parse_skin_ini(skin_dir: &Path) -> SkinIni {
         }
     }
     ini
+}
+
+fn find_skin_ini(skin_dir: &Path) -> Option<PathBuf> {
+    ["skin.ini", "Skin.ini"]
+        .into_iter()
+        .map(|filename| skin_dir.join(filename))
+        .find(|path| path.is_file())
 }
 
 fn parse_skin_color(value: &str) -> Option<ComboColor> {
@@ -2447,62 +2896,82 @@ struct ModIconSpec {
 fn mod_icon_specs() -> Vec<ModIconSpec> {
     vec![
         ModIconSpec {
-            bit: 1 << 0,
+            bit: MOD_NO_FAIL,
             acronym: "NF",
             color: Color::rgb(65, 185, 90),
         },
         ModIconSpec {
-            bit: 1 << 1,
+            bit: MOD_EASY,
             acronym: "EZ",
             color: Color::rgb(73, 192, 108),
         },
         ModIconSpec {
-            bit: 1 << 3,
+            bit: MOD_TOUCH_DEVICE,
+            acronym: "TD",
+            color: Color::rgb(82, 164, 214),
+        },
+        ModIconSpec {
+            bit: MOD_HIDDEN,
             acronym: "HD",
             color: Color::rgb(247, 188, 57),
         },
         ModIconSpec {
-            bit: 1 << 4,
+            bit: MOD_HARD_ROCK,
             acronym: "HR",
             color: Color::rgb(233, 74, 74),
         },
         ModIconSpec {
-            bit: 1 << 5,
+            bit: MOD_SUDDEN_DEATH,
             acronym: "SD",
             color: Color::rgb(217, 72, 84),
         },
         ModIconSpec {
-            bit: 1 << 6,
+            bit: MOD_DOUBLE_TIME,
             acronym: "DT",
             color: Color::rgb(80, 161, 238),
         },
         ModIconSpec {
-            bit: 1 << 8,
+            bit: MOD_RELAX,
+            acronym: "RX",
+            color: Color::rgb(94, 188, 232),
+        },
+        ModIconSpec {
+            bit: MOD_HALF_TIME,
             acronym: "HT",
             color: Color::rgb(128, 148, 174),
         },
         ModIconSpec {
-            bit: 1 << 9,
+            bit: MOD_NIGHTCORE,
             acronym: "NC",
             color: Color::rgb(174, 95, 230),
         },
         ModIconSpec {
-            bit: 1 << 10,
+            bit: MOD_FLASHLIGHT,
             acronym: "FL",
             color: Color::rgb(112, 90, 210),
         },
         ModIconSpec {
-            bit: 1 << 12,
+            bit: MOD_AUTOPLAY,
+            acronym: "AT",
+            color: Color::rgb(86, 190, 190),
+        },
+        ModIconSpec {
+            bit: MOD_SPUN_OUT,
             acronym: "SO",
             color: Color::rgb(230, 156, 66),
         },
         ModIconSpec {
-            bit: 1 << 14,
+            bit: MOD_AUTOPILOT,
+            acronym: "AP",
+            color: Color::rgb(121, 164, 238),
+        },
+        ModIconSpec {
+            bit: MOD_PERFECT,
             acronym: "PF",
             color: Color::rgb(220, 82, 118),
         },
         ModIconSpec {
-            bit: 1 << 29,
+            bit: MOD_SCORE_V2,
             acronym: "V2",
             color: Color::rgb(88, 180, 210),
         },
@@ -2523,7 +2992,7 @@ struct PreparedSkinAssets {
     follow_point: Option<RgbaImage>,
     mod_icons: Vec<ModIconAsset>,
     slider_border: ComboColor,
-    slider_track_override: ComboColor,
+    slider_track_override: Option<ComboColor>,
     default_digits: Vec<Option<RgbaImage>>,
     score_digits: Vec<Option<RgbaImage>>,
     score_x: Option<RgbaImage>,
@@ -2556,11 +3025,7 @@ impl Default for PreparedSkinAssets {
                 g: 255,
                 b: 255,
             },
-            slider_track_override: ComboColor {
-                r: 18,
-                g: 20,
-                b: 24,
-            },
+            slider_track_override: None,
             default_digits: Vec::new(),
             score_digits: Vec::new(),
             score_x: None,
@@ -2577,9 +3042,16 @@ impl Default for PreparedSkinAssets {
 }
 
 impl PreparedSkinAssets {
-    fn new(skin_assets: &SkinAssets, transform: PlayfieldTransform, circle_size: f64) -> Self {
+    fn new(
+        skin_assets: &SkinAssets,
+        transform: PlayfieldTransform,
+        circle_size: f64,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let radius = osu_circle_radius(circle_size) * transform.scale;
         let hitcircle_width = (radius * 2.0).ceil().max(1.0) as u32;
+        let hud_scale = hud_scale(width, height);
         Self {
             cursor: skin_assets
                 .cursor
@@ -2637,25 +3109,29 @@ impl PreparedSkinAssets {
             score_digits: skin_assets
                 .score_digits
                 .iter()
-                .map(|digit| digit.as_ref().map(|image| scale_image(image, 28)))
+                .map(|digit| {
+                    digit
+                        .as_ref()
+                        .map(|image| scale_image(image, scaled_width(28.0, hud_scale)))
+                })
                 .collect(),
             score_x: skin_assets
                 .score_x
                 .as_ref()
-                .map(|image| scale_image(image, 30)),
+                .map(|image| scale_image(image, scaled_width(30.0, hud_scale))),
             score_percent: skin_assets
                 .score_percent
                 .as_ref()
-                .map(|image| scale_image(image, 30)),
+                .map(|image| scale_image(image, scaled_width(30.0, hud_scale))),
             score_dot: skin_assets
                 .score_dot
                 .as_ref()
-                .map(|image| scale_image(image, 14)),
+                .map(|image| scale_image(image, scaled_width(14.0, hud_scale))),
             scorebar_colour: skin_assets.scorebar_colour.clone(),
             input_overlay_key: skin_assets
                 .input_overlay_key
                 .as_ref()
-                .map(|image| scale_image(image, 92)),
+                .map(|image| scale_image(image, scaled_width(92.0, hud_scale))),
             hit300: skin_assets
                 .hit300
                 .as_ref()
@@ -2686,9 +3162,13 @@ struct PreparedHitObject {
     screen_x: f64,
     screen_y: f64,
     slider_screen_points: Vec<(f64, f64)>,
-    slider_border_pixels: Vec<usize>,
-    slider_body_pixels: Vec<usize>,
-    slider_tint_pixels: Vec<usize>,
+    slider_body_pixels: Vec<PreparedSliderPixel>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PreparedSliderPixel {
+    index: usize,
+    distance: f32,
 }
 
 impl PreparedHitObjects {
@@ -2735,38 +3215,16 @@ impl PreparedHitObject {
                 .collect(),
             _ => Vec::new(),
         };
-        let (slider_border_pixels, slider_body_pixels, slider_tint_pixels) =
-            if prepare_slider_pixels && slider_screen_points.len() >= 2 {
-                (
-                    collect_polyline_pixels(
-                        width,
-                        height,
-                        &slider_screen_points,
-                        slider_radius * 2.06,
-                    ),
-                    collect_polyline_pixels(
-                        width,
-                        height,
-                        &slider_screen_points,
-                        slider_radius * 1.78,
-                    ),
-                    collect_polyline_pixels(
-                        width,
-                        height,
-                        &slider_screen_points,
-                        slider_radius * 1.48,
-                    ),
-                )
-            } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
+        let slider_body_pixels = if prepare_slider_pixels && slider_screen_points.len() >= 2 {
+            collect_slider_body_pixels(width, height, &slider_screen_points, slider_radius)
+        } else {
+            Vec::new()
+        };
         Self {
             screen_x,
             screen_y,
             slider_screen_points,
-            slider_border_pixels,
             slider_body_pixels,
-            slider_tint_pixels,
         }
     }
 }
@@ -2803,37 +3261,50 @@ fn scale_image(image: &RgbaImage, target_width: u32) -> RgbaImage {
     output
 }
 
-fn collect_polyline_pixels(
+fn collect_slider_body_pixels(
     width: u32,
     height: u32,
     points: &[(f64, f64)],
-    thickness: f64,
-) -> Vec<usize> {
+    outer_radius: f64,
+) -> Vec<PreparedSliderPixel> {
     if width == 0 || height == 0 || points.len() < 2 {
         return Vec::new();
     }
 
     let pixel_count = (width as usize).saturating_mul(height as usize);
-    let mut mask = vec![false; pixel_count];
+    let mut distances = vec![f32::INFINITY; pixel_count];
     for pair in points.windows(2) {
-        mark_line_pixels(&mut mask, width, height, pair[0], pair[1], thickness);
+        collect_slider_segment_pixels(
+            &mut distances,
+            width,
+            height,
+            pair[0],
+            pair[1],
+            outer_radius,
+        );
     }
 
-    mask.into_iter()
+    distances
+        .into_iter()
         .enumerate()
-        .filter_map(|(index, active)| active.then_some(index * 3))
+        .filter_map(|(pixel_index, distance)| {
+            distance.is_finite().then_some(PreparedSliderPixel {
+                index: pixel_index * 3,
+                distance,
+            })
+        })
         .collect()
 }
 
-fn mark_line_pixels(
-    mask: &mut [bool],
+fn collect_slider_segment_pixels(
+    distances: &mut [f32],
     width: u32,
     height: u32,
     start: (f64, f64),
     end: (f64, f64),
-    thickness: f64,
+    outer_radius: f64,
 ) {
-    let radius = (thickness / 2.0).max(0.5);
+    let radius = outer_radius.max(0.5);
     let min_x = ((start.0.min(end.0) - radius).floor() as i32).max(0);
     let max_x = ((start.0.max(end.0) + radius).ceil() as i32).min(width as i32 - 1);
     let min_y = ((start.1.min(end.1) - radius).floor() as i32).max(0);
@@ -2842,29 +3313,19 @@ fn mark_line_pixels(
         return;
     }
 
-    let length_sq = distance_squared(start, end);
     let radius_sq = radius * radius;
     for y in min_y..=max_y {
-        let mut mask_index = y as usize * width as usize + min_x as usize;
+        let mut pixel_index = y as usize * width as usize + min_x as usize;
         for x in min_x..=max_x {
             let point = (x as f64 + 0.5, y as f64 + 0.5);
-            let distance_sq_to_segment = if length_sq <= 0.001 {
-                distance_squared(point, start)
-            } else {
-                let t = (((point.0 - start.0) * (end.0 - start.0)
-                    + (point.1 - start.1) * (end.1 - start.1))
-                    / length_sq)
-                    .clamp(0.0, 1.0);
-                let projection = (
-                    start.0 + (end.0 - start.0) * t,
-                    start.1 + (end.1 - start.1) * t,
-                );
-                distance_squared(point, projection)
-            };
+            let distance_sq_to_segment = distance_squared_to_segment(point, start, end);
             if distance_sq_to_segment <= radius_sq {
-                mask[mask_index] = true;
+                let distance = distance_sq_to_segment.sqrt() as f32;
+                if distance < distances[pixel_index] {
+                    distances[pixel_index] = distance;
+                }
             }
-            mask_index += 1;
+            pixel_index += 1;
         }
     }
 }
@@ -2914,6 +3375,10 @@ fn draw_hit_object(
     prepared_object: &PreparedHitObject,
     time_ms: i32,
 ) -> HitObjectDrawResult {
+    if !should_draw_hit_object(object, time_ms, mods) {
+        return HitObjectDrawResult::hidden();
+    }
+
     let preempt_ms = approach_preempt_ms(beatmap.approach_rate);
     let fade_in_ms = approach_fade_in_ms(beatmap.approach_rate, preempt_ms);
     let visible_start = object.time - preempt_ms;
@@ -2956,7 +3421,10 @@ fn draw_hit_object(
             }
         }
         HitObjectKind::Slider { repeat_count, .. } => {
-            let slider_alpha = slider_object_alpha(object, time_ms, alpha);
+            let slider_alpha = slider_object_alpha(object, time_ms, alpha, mods);
+            if has_hidden(mods) && slider_alpha == 0 {
+                return HitObjectDrawResult::hidden();
+            }
             let slider_head_alpha = slider_head_alpha(object, time_ms, slider_alpha);
             let slider_head_color = combo_color.with_alpha(slider_head_alpha);
             let (slider_head_x, slider_head_y) =
@@ -2965,48 +3433,40 @@ fn draw_hit_object(
                 slider_head_combo_alpha(object, time_ms, slider_head_alpha);
             let slider_body_progress =
                 slider_body_progress(object, prepared_object, time_ms, preempt_ms, fade_in_ms);
-            slider_body_visible = draw_slider_body(
-                canvas,
-                skin_assets,
-                prepared_object,
-                radius,
-                slider_alpha,
-                slider_body_progress,
-            );
+            if slider_alpha > 0 {
+                slider_body_visible = draw_slider_body(
+                    canvas,
+                    skin_assets,
+                    prepared_object,
+                    radius,
+                    slider_alpha,
+                    combo_color.with_alpha(slider_alpha),
+                    slider_body_progress,
+                );
+            }
             let tail_visible = if slider_body_progress.reverse {
                 slider_body_progress.end >= 0.995
             } else {
                 slider_body_progress.end >= 0.995 && slider_body_progress.start < 0.995
             };
             if tail_visible {
-                if let Some(&(end_x, end_y)) = prepared_object.slider_screen_points.last() {
-                    draw_circle_with_skin(
+                if repeat_count > 1 {
+                    draw_reverse_arrow(
                         canvas,
                         skin_assets,
-                        end_x,
-                        end_y,
-                        radius,
-                        (slider_alpha as f64 * 0.78) as u8,
-                        combo_color.with_alpha((slider_alpha as f64 * 0.78) as u8),
+                        prepared_object,
+                        SliderReverseEnd::Tail,
+                        (slider_alpha as f64 * 0.86) as u8,
                     );
-                    if repeat_count > 1 {
-                        draw_reverse_arrow(
-                            canvas,
-                            skin_assets,
-                            prepared_object,
-                            SliderReverseEnd::Tail,
-                            (slider_alpha as f64 * 0.86) as u8,
-                        );
-                    }
-                    if repeat_count > 2 {
-                        draw_reverse_arrow(
-                            canvas,
-                            skin_assets,
-                            prepared_object,
-                            SliderReverseEnd::Head,
-                            (slider_alpha as f64 * 0.72) as u8,
-                        );
-                    }
+                }
+                if repeat_count > 2 {
+                    draw_reverse_arrow(
+                        canvas,
+                        skin_assets,
+                        prepared_object,
+                        SliderReverseEnd::Head,
+                        (slider_alpha as f64 * 0.72) as u8,
+                    );
                 }
             }
             if time_ms <= object.time {
@@ -3058,14 +3518,16 @@ fn draw_hit_object(
                     slider_head_combo_alpha,
                 );
             }
-            draw_slider_follow_circle(
-                canvas,
-                skin_assets,
-                prepared_object,
-                object,
-                time_ms,
-                radius,
-            );
+            if !has_hidden(mods) {
+                draw_slider_follow_circle(
+                    canvas,
+                    skin_assets,
+                    prepared_object,
+                    object,
+                    time_ms,
+                    radius,
+                );
+            }
             draw_slider_score_points(
                 canvas,
                 skin_assets,
@@ -3102,10 +3564,10 @@ fn draw_hit_object(
 
 fn object_visible_end(object: &HitObject) -> i32 {
     match object.kind {
-        HitObjectKind::Circle => object.time + 40,
-        HitObjectKind::Slider { .. } => object.end_time + 180,
+        HitObjectKind::Circle => object.time + HIT_OBJECT_FADE_OUT_MS,
+        HitObjectKind::Slider { .. } => object.end_time + SLIDER_FADE_OUT_MS,
         HitObjectKind::Spinner | HitObjectKind::Hold | HitObjectKind::Unknown => {
-            object.end_time + 450
+            object.end_time + SPINNER_FADE_OUT_MS
         }
     }
 }
@@ -3134,45 +3596,62 @@ fn object_alpha(
 ) -> u8 {
     if time_ms < object.time {
         let age = time_ms - (object.time - preempt_ms);
-        let fade_in = f64::from(age) / f64::from((fade_in_ms / 2).max(1));
+        let fade_in = fade_in_alpha(age, fade_in_ms);
         if has_hidden(mods) {
-            let fade_out_duration = ((preempt_ms as f64 * 0.32).round() as i32).max(120);
-            let fade_out_start = object.time - fade_out_duration;
-            let alpha = if time_ms < fade_out_start {
-                fade_in.clamp(0.0, 1.0)
-            } else {
-                let fade_out = f64::from(object.time - time_ms) / f64::from(fade_out_duration);
-                fade_in.clamp(0.0, 1.0).min(fade_out.clamp(0.0, 1.0))
-            };
-            return (alpha * 255.0) as u8;
+            return (hidden_pre_hit_alpha(age, preempt_ms) * 255.0) as u8;
         }
-        return (fade_in.clamp(0.0, 1.0) * 255.0) as u8;
+        return (fade_in * 255.0) as u8;
     }
-    if has_hidden(mods) && !matches!(object.kind, HitObjectKind::Slider { .. }) {
+    if has_hidden(mods) {
         return 0;
     }
     let fade_ms = match object.kind {
-        HitObjectKind::Circle => 35.0,
-        HitObjectKind::Slider { .. } => 180.0,
-        HitObjectKind::Spinner | HitObjectKind::Hold | HitObjectKind::Unknown => 450.0,
+        HitObjectKind::Circle => HIT_OBJECT_FADE_OUT_MS,
+        HitObjectKind::Slider { .. } => SLIDER_FADE_OUT_MS,
+        HitObjectKind::Spinner | HitObjectKind::Hold | HitObjectKind::Unknown => {
+            SPINNER_FADE_OUT_MS
+        }
     };
-    let fade = 1.0 - f64::from(time_ms - object.end_time) / fade_ms;
+    let fade = 1.0 - f64::from(time_ms - object.end_time) / f64::from(fade_ms);
     (fade.clamp(0.0, 1.0) * 255.0) as u8
 }
 
-fn has_hidden(mods: i32) -> bool {
-    mods & (1 << 3) != 0
+fn fade_in_alpha(age_ms: i32, fade_in_ms: i32) -> f64 {
+    smoothstep(0.0, f64::from(fade_in_ms.max(1)), f64::from(age_ms))
 }
 
-fn has_hard_rock(mods: i32) -> bool {
-    mods & (1 << 4) != 0
+fn hidden_pre_hit_alpha(age_ms: i32, preempt_ms: i32) -> f64 {
+    let progress = f64::from(age_ms) / f64::from(preempt_ms.max(1));
+    let fade_in_end = 0.16;
+    let fade_out_start = 0.22;
+    let fade_out_end = 0.58;
+    if progress < fade_out_start {
+        return smoothstep(0.0, fade_in_end, progress);
+    }
+    if progress < fade_out_end {
+        return 1.0 - smoothstep(fade_out_start, fade_out_end, progress);
+    }
+    0.0
 }
 
-fn slider_object_alpha(object: &HitObject, _time_ms: i32, base_alpha: u8) -> u8 {
+fn should_draw_hit_object(object: &HitObject, time_ms: i32, mods: i32) -> bool {
+    !hidden_slider_has_disappeared(object, time_ms, mods)
+}
+
+fn slider_object_alpha(object: &HitObject, time_ms: i32, base_alpha: u8, mods: i32) -> u8 {
     if !matches!(object.kind, HitObjectKind::Slider { .. }) {
         return base_alpha;
     }
+    if hidden_slider_has_disappeared(object, time_ms, mods) {
+        return 0;
+    }
     base_alpha
+}
+
+fn hidden_slider_has_disappeared(object: &HitObject, time_ms: i32, mods: i32) -> bool {
+    has_hidden(mods)
+        && matches!(object.kind, HitObjectKind::Slider { .. })
+        && time_ms >= object.time
 }
 
 fn slider_snake_progress(
@@ -3254,7 +3733,8 @@ fn slider_head_alpha(object: &HitObject, time_ms: i32, base_alpha: u8) -> u8 {
         return 0;
     }
 
-    let fade = (1.0 - f64::from(time_ms - object.time) / 150.0).clamp(0.52, 1.0);
+    let fade = (1.0 - f64::from(time_ms - object.time) / f64::from(SLIDER_HEAD_ACTIVE_FADE_MS))
+        .clamp(0.45, 1.0);
     (f64::from(base_alpha) * fade) as u8
 }
 
@@ -3266,7 +3746,8 @@ fn slider_head_combo_alpha(object: &HitObject, time_ms: i32, base_alpha: u8) -> 
         return base_alpha;
     }
 
-    let fade = (1.0 - f64::from(time_ms - object.time) / 70.0).clamp(0.0, 1.0);
+    let fade = 1.0 - f64::from(time_ms - object.time) / f64::from(SLIDER_COMBO_FADE_MS);
+    let fade = smoothstep(0.0, 1.0, fade.clamp(0.0, 1.0));
     (f64::from(base_alpha) * fade) as u8
 }
 
@@ -3314,28 +3795,16 @@ fn draw_slider_body(
     prepared_object: &PreparedHitObject,
     radius: f64,
     alpha: u8,
+    combo_color: Color,
     progress: SliderBodyProgress,
 ) -> bool {
+    if alpha == 0 {
+        return false;
+    }
     let screen_points = &prepared_object.slider_screen_points;
     if screen_points.len() < 2 {
         return false;
     }
-
-    let slider_border = skin_assets.slider_border;
-    let slider_track = skin_assets.slider_track_override;
-    let border = Color::rgba(
-        slider_border.r,
-        slider_border.g,
-        slider_border.b,
-        (f64::from(alpha) * 0.88) as u8,
-    );
-    let body = Color::rgba(
-        slider_track.r,
-        slider_track.g,
-        slider_track.b,
-        (f64::from(alpha) * 0.92) as u8,
-    );
-    let inner = Color::rgba(255, 255, 255, (f64::from(alpha) * 0.06) as u8);
 
     let start_progress = progress.start.clamp(0.0, 1.0);
     let end_progress = progress.end.clamp(0.0, 1.0);
@@ -3343,25 +3812,91 @@ fn draw_slider_body(
         return false;
     }
 
+    let style = SliderBodyStyle::new(skin_assets, alpha, radius, combo_color);
     if start_progress <= 0.001
         && end_progress >= 0.999
-        && !prepared_object.slider_border_pixels.is_empty()
         && !prepared_object.slider_body_pixels.is_empty()
-        && !prepared_object.slider_tint_pixels.is_empty()
     {
-        canvas.blend_prepared_pixels(&prepared_object.slider_border_pixels, border);
-        canvas.blend_prepared_pixels(&prepared_object.slider_body_pixels, body);
-        canvas.blend_prepared_pixels(&prepared_object.slider_tint_pixels, inner);
+        canvas.blend_prepared_slider_pixels(&prepared_object.slider_body_pixels, style);
+        draw_slider_path_guide(canvas, screen_points, style);
     } else {
-        let visible_points = polyline_slice_points(screen_points, start_progress, end_progress);
-        if visible_points.len() < 2 {
+        let sliced_points = polyline_slice_points(screen_points, start_progress, end_progress);
+        if sliced_points.len() < 2 {
             return false;
         }
-        canvas.stroke_polyline(&visible_points, radius * 2.06, border);
-        canvas.stroke_polyline(&visible_points, radius * 1.78, body);
-        canvas.stroke_polyline(&visible_points, radius * 1.48, inner);
+        canvas.draw_slider_body_distance_field(&sliced_points, style);
+        draw_slider_path_guide(canvas, &sliced_points, style);
     }
     true
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SliderBodyStyle {
+    border: Color,
+    track: Color,
+    guide_shadow: Color,
+    guide: Color,
+    border_start: f64,
+    outer_radius: f64,
+    edge_softness: f64,
+    guide_thickness: f64,
+}
+
+impl SliderBodyStyle {
+    fn new(skin_assets: &PreparedSkinAssets, alpha: u8, radius: f64, combo_color: Color) -> Self {
+        let slider_border = skin_assets.slider_border;
+        let track = skin_assets
+            .slider_track_override
+            .map(|slider_track| slider_track_color(slider_track, alpha))
+            .unwrap_or_else(|| combo_color.with_alpha(alpha));
+        Self {
+            border: Color::rgba(slider_border.r, slider_border.g, slider_border.b, alpha),
+            track,
+            guide_shadow: Color::rgba(0, 0, 0, (f64::from(alpha) * 0.24).round() as u8),
+            guide: Color::rgba(
+                slider_border.r,
+                slider_border.g,
+                slider_border.b,
+                (f64::from(alpha) * 0.62).round() as u8,
+            ),
+            border_start: radius * 0.78,
+            outer_radius: radius,
+            edge_softness: (radius * 0.055).clamp(0.75, 2.5),
+            guide_thickness: (radius * 0.075).clamp(2.0, 5.0),
+        }
+    }
+
+    fn color_at_distance(self, distance: f64) -> Color {
+        if distance > self.outer_radius {
+            return Color::rgba(0, 0, 0, 0);
+        }
+
+        let edge_alpha = ((self.outer_radius - distance) / self.edge_softness).clamp(0.0, 1.0);
+        if distance >= self.border_start {
+            let border_alpha = f64::from(self.border.a) * edge_alpha;
+            return self.border.with_alpha(border_alpha.round() as u8);
+        }
+
+        self.track
+    }
+}
+
+fn draw_slider_path_guide(canvas: &mut Canvas, points: &[(f64, f64)], style: SliderBodyStyle) {
+    if points.len() < 2 || style.guide.a == 0 {
+        return;
+    }
+    canvas.stroke_polyline(points, style.guide_thickness + 1.5, style.guide_shadow);
+    canvas.stroke_polyline(points, style.guide_thickness, style.guide);
+}
+
+fn slider_track_color(color: ComboColor, alpha: u8) -> Color {
+    let brightness = u16::from(color.r) + u16::from(color.g) + u16::from(color.b);
+    let track_alpha = if brightness <= 45 {
+        (f64::from(alpha) * 0.62) as u8
+    } else {
+        alpha
+    };
+    Color::rgba(color.r, color.g, color.b, track_alpha)
 }
 
 fn draw_slider_ball(
@@ -3373,6 +3908,9 @@ fn draw_slider_ball(
     radius: f64,
     alpha: u8,
 ) {
+    if alpha == 0 {
+        return;
+    }
     let HitObjectKind::Slider { repeat_count, .. } = object.kind else {
         return;
     };
@@ -3439,6 +3977,9 @@ fn draw_slider_score_points(
     alpha: u8,
     snake_progress: f64,
 ) {
+    if alpha == 0 {
+        return;
+    }
     let HitObjectKind::Slider { repeat_count, .. } = object.kind else {
         return;
     };
@@ -3569,6 +4110,9 @@ fn draw_reverse_arrow(
     end: SliderReverseEnd,
     alpha: u8,
 ) {
+    if alpha == 0 {
+        return;
+    }
     let Some(reverse_arrow) = skin_assets.reverse_arrow.as_ref() else {
         return;
     };
@@ -3745,6 +4289,8 @@ fn slider_points(object: &HitObject, curve: &str) -> Vec<(f64, f64)> {
 
 fn slider_control_points(object: &HitObject, curve: &str) -> Vec<(f64, f64)> {
     let mut points = vec![(object.stacked_x, object.stacked_y)];
+    let stack_offset_x = object.stacked_x - f64::from(object.x);
+    let stack_offset_y = object.stacked_y - f64::from(object.y);
     for raw_point in curve.split('|').skip(1) {
         let Some((x, y)) = raw_point.split_once(':') else {
             continue;
@@ -3755,7 +4301,7 @@ fn slider_control_points(object: &HitObject, curve: &str) -> Vec<(f64, f64)> {
         let Ok(y) = y.parse::<f64>() else {
             continue;
         };
-        points.push((x, y));
+        points.push((x + stack_offset_x, y + stack_offset_y));
     }
     points
 }
@@ -4221,6 +4767,61 @@ impl Canvas {
         }
     }
 
+    fn draw_slider_body_distance_field(&mut self, points: &[(f64, f64)], style: SliderBodyStyle) {
+        if points.len() < 2 {
+            return;
+        }
+
+        let radius = style.outer_radius.max(0.5);
+        let min_x = (points
+            .iter()
+            .map(|point| point.0)
+            .fold(f64::INFINITY, f64::min)
+            - radius)
+            .floor()
+            .max(0.0) as i32;
+        let max_x = (points
+            .iter()
+            .map(|point| point.0)
+            .fold(f64::NEG_INFINITY, f64::max)
+            + radius)
+            .ceil()
+            .min(f64::from(self.width) - 1.0) as i32;
+        let min_y = (points
+            .iter()
+            .map(|point| point.1)
+            .fold(f64::INFINITY, f64::min)
+            - radius)
+            .floor()
+            .max(0.0) as i32;
+        let max_y = (points
+            .iter()
+            .map(|point| point.1)
+            .fold(f64::NEG_INFINITY, f64::max)
+            + radius)
+            .ceil()
+            .min(f64::from(self.height) - 1.0) as i32;
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+
+        let radius_sq = radius * radius;
+        for y in min_y..=max_y {
+            let mut index = ((y as u32 * self.width + min_x as u32) * 3) as usize;
+            for x in min_x..=max_x {
+                let point = (x as f64 + 0.5, y as f64 + 0.5);
+                let distance_sq_to_path = distance_squared_to_polyline(point, points);
+                if distance_sq_to_path <= radius_sq {
+                    self.blend_pixel_at_index(
+                        index,
+                        style.color_at_distance(distance_sq_to_path.sqrt()),
+                    );
+                }
+                index += 3;
+            }
+        }
+    }
+
     fn draw_cover_image(&mut self, image: &DynamicImage, darken: f64) {
         let (source_width, source_height) = image.dimensions();
         if source_width == 0 || source_height == 0 || self.width == 0 || self.height == 0 {
@@ -4253,6 +4854,128 @@ impl Canvas {
         }
     }
 
+    fn darken_outside_soft_circle(
+        &mut self,
+        center_x: f64,
+        center_y: f64,
+        inner_radius: f64,
+        outer_radius: f64,
+        outside_shade: f64,
+    ) {
+        let inner_radius = inner_radius.max(0.0);
+        let outer_radius = outer_radius.max(inner_radius + 1.0);
+        let outside_shade = outside_shade.clamp(0.0, 1.0);
+        let inner_radius_sq = inner_radius * inner_radius;
+        let outer_radius_sq = outer_radius * outer_radius;
+        for y in 0..self.height {
+            let dy = f64::from(y) + 0.5 - center_y;
+            let dy_sq = dy * dy;
+            if dy_sq >= outer_radius_sq {
+                self.multiply_row_range(y, 0, self.width, outside_shade);
+                continue;
+            }
+
+            let outer_dx = (outer_radius_sq - dy_sq).sqrt();
+            let outer_left = (center_x - outer_dx).floor().max(0.0) as u32;
+            let outer_right = (center_x + outer_dx).ceil().min(f64::from(self.width)) as u32;
+            self.multiply_row_range(y, 0, outer_left, outside_shade);
+            self.multiply_row_range(y, outer_right, self.width, outside_shade);
+
+            let (inner_left, inner_right) = if dy_sq < inner_radius_sq {
+                let inner_dx = (inner_radius_sq - dy_sq).sqrt();
+                (
+                    (center_x - inner_dx)
+                        .ceil()
+                        .clamp(0.0, f64::from(self.width)) as u32,
+                    (center_x + inner_dx)
+                        .floor()
+                        .clamp(0.0, f64::from(self.width)) as u32,
+                )
+            } else {
+                let center = center_x.round().clamp(0.0, f64::from(self.width)) as u32;
+                (center, center)
+            };
+
+            self.darken_soft_edge_row(
+                y,
+                outer_left,
+                inner_left,
+                center_x,
+                center_y,
+                inner_radius,
+                outer_radius,
+                outside_shade,
+            );
+            self.darken_soft_edge_row(
+                y,
+                inner_right,
+                outer_right,
+                center_x,
+                center_y,
+                inner_radius,
+                outer_radius,
+                outside_shade,
+            );
+        }
+    }
+
+    fn darken_soft_edge_row(
+        &mut self,
+        y: u32,
+        start_x: u32,
+        end_x: u32,
+        center_x: f64,
+        center_y: f64,
+        inner_radius: f64,
+        outer_radius: f64,
+        outside_shade: f64,
+    ) {
+        if start_x >= end_x {
+            return;
+        }
+
+        let dy = f64::from(y) + 0.5 - center_y;
+        let dy_sq = dy * dy;
+        let mut index = ((y * self.width + start_x) * 3) as usize;
+        for x in start_x..end_x {
+            let dx = f64::from(x) + 0.5 - center_x;
+            let distance = (dx * dx + dy_sq).sqrt();
+            let edge = (distance - inner_radius) / (outer_radius - inner_radius).max(1.0);
+            let shade = lerp(1.0, outside_shade, edge.clamp(0.0, 1.0));
+            self.multiply_pixel_at_index(index, shade_factor(shade));
+            index += 3;
+        }
+    }
+
+    fn multiply_row_range(&mut self, y: u32, start_x: u32, end_x: u32, shade: f64) {
+        if start_x >= end_x || y >= self.height || shade >= 0.999 {
+            return;
+        }
+        let shade = shade_factor(shade);
+        if shade >= 256 {
+            return;
+        }
+        let start_x = start_x.min(self.width);
+        let end_x = end_x.min(self.width);
+        let mut index = ((y * self.width + start_x) * 3) as usize;
+        for _ in start_x..end_x {
+            self.multiply_pixel_at_index(index, shade);
+            index += 3;
+        }
+    }
+
+    fn multiply_pixel_at_index(&mut self, index: usize, shade: u16) {
+        if shade == 0 {
+            self.pixels[index] = 0;
+            self.pixels[index + 1] = 0;
+            self.pixels[index + 2] = 0;
+        } else {
+            self.pixels[index] = shade_channel(self.pixels[index], shade);
+            self.pixels[index + 1] = shade_channel(self.pixels[index + 1], shade);
+            self.pixels[index + 2] = shade_channel(self.pixels[index + 2], shade);
+        }
+    }
+
     fn draw_centered_image_native(
         &mut self,
         image: &RgbaImage,
@@ -4262,7 +4985,7 @@ impl Canvas {
     ) {
         let source_width = image.width();
         let source_height = image.height();
-        if source_width == 0 || source_height == 0 {
+        if source_width == 0 || source_height == 0 || alpha == 0 {
             return;
         }
 
@@ -4547,23 +5270,16 @@ impl Canvas {
         self.pixels[index + 2] = blend_channel(self.pixels[index + 2], color.b, color.a);
     }
 
-    fn blend_prepared_pixels(&mut self, pixels: &[usize], color: Color) {
-        if color.a == 255 {
-            for &index in pixels {
-                self.pixels[index] = color.r;
-                self.pixels[index + 1] = color.g;
-                self.pixels[index + 2] = color.b;
-            }
-            return;
-        }
-        if color.a == 0 {
-            return;
-        }
-
-        for &index in pixels {
-            self.pixels[index] = blend_channel(self.pixels[index], color.r, color.a);
-            self.pixels[index + 1] = blend_channel(self.pixels[index + 1], color.g, color.a);
-            self.pixels[index + 2] = blend_channel(self.pixels[index + 2], color.b, color.a);
+    fn blend_prepared_slider_pixels(
+        &mut self,
+        pixels: &[PreparedSliderPixel],
+        style: SliderBodyStyle,
+    ) {
+        for pixel in pixels {
+            self.blend_pixel_at_index(
+                pixel.index,
+                style.color_at_distance(f64::from(pixel.distance)),
+            );
         }
     }
 
@@ -4619,8 +5335,21 @@ fn blend_channel(dst: u8, src: u8, alpha: u8) -> u8 {
     ((dst * (255 - alpha) + src * alpha + 127) / 255) as u8
 }
 
+fn shade_factor(shade: f64) -> u16 {
+    (shade.clamp(0.0, 1.0) * 256.0).round() as u16
+}
+
+fn shade_channel(value: u8, shade: u16) -> u8 {
+    ((u16::from(value) * shade + 128) >> 8).min(255) as u8
+}
+
 fn multiply_channel(value: u8, tint: u8) -> u8 {
     ((u16::from(value) * u16::from(tint) + 127) / 255) as u8
+}
+
+fn smoothstep(edge0: f64, edge1: f64, value: f64) -> f64 {
+    let t = ((value - edge0) / (edge1 - edge0).max(0.001)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn sampled_canvas_checksum(canvas: &Canvas, frame_index: u32) -> u64 {
@@ -4645,6 +5374,29 @@ fn lerp(start: f64, end: f64, progress: f64) -> f64 {
 
 fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
     distance_squared(a, b).sqrt()
+}
+
+fn distance_squared_to_polyline(point: (f64, f64), points: &[(f64, f64)]) -> f64 {
+    let mut best = f64::INFINITY;
+    for pair in points.windows(2) {
+        best = best.min(distance_squared_to_segment(point, pair[0], pair[1]));
+    }
+    best
+}
+
+fn distance_squared_to_segment(point: (f64, f64), start: (f64, f64), end: (f64, f64)) -> f64 {
+    let length_sq = distance_squared(start, end);
+    if length_sq <= 0.001 {
+        return distance_squared(point, start);
+    }
+    let t = (((point.0 - start.0) * (end.0 - start.0) + (point.1 - start.1) * (end.1 - start.1))
+        / length_sq)
+        .clamp(0.0, 1.0);
+    let projection = (
+        start.0 + (end.0 - start.0) * t,
+        start.1 + (end.1 - start.1) * t,
+    );
+    distance_squared(point, projection)
 }
 
 fn distance_squared(a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -4696,7 +5448,17 @@ fn escape_json(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::PlayfieldTransform;
+    use super::{
+        Canvas, HIT_OBJECT_FADE_OUT_MS, HitObject, HitObjectKind, PlayfieldTransform,
+        PreparedHitObjects, PreparedSkinAssets, ReplayVisualTimeline, SkinAssets,
+        draw_cursor_trail, fade_in_alpha, hidden_pre_hit_alpha, hidden_slider_has_disappeared,
+        object_alpha, render_preview_canvas_into, should_draw_cursor_trail,
+        should_draw_cursor_trail_sample, slider_control_points, slider_object_alpha,
+    };
+    use crate::beatmap::{Beatmap, ComboColor, HitSample};
+    use crate::osu_mods::{MOD_AUTOPLAY, MOD_HIDDEN};
+    use crate::replay::ReplayMetadata;
+    use crate::timeline::SampledCursor;
 
     #[test]
     fn maps_center_of_osu_playfield_to_center_of_image() {
@@ -4704,5 +5466,337 @@ mod tests {
         let (x, y) = transform.map(256.0, 192.0);
         assert!((x - 960.0).abs() < 0.001);
         assert!((y - 540.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn object_fade_in_uses_full_fade_window() {
+        assert_eq!(fade_in_alpha(0, 400), 0.0);
+        assert!(fade_in_alpha(100, 400) < 0.25);
+        assert!((fade_in_alpha(200, 400) - 0.5).abs() < 0.001);
+        assert!(fade_in_alpha(300, 400) > 0.75);
+        assert_eq!(fade_in_alpha(400, 400), 1.0);
+    }
+
+    #[test]
+    fn circle_fades_out_after_hit_time() {
+        let object = test_circle(1000);
+        assert_eq!(object_alpha(&object, 1000, 600, 400, 0), 255);
+        let middle = object_alpha(&object, 1000 + HIT_OBJECT_FADE_OUT_MS / 2, 600, 400, 0);
+        assert!((120..=136).contains(&middle));
+        assert_eq!(
+            object_alpha(&object, 1000 + HIT_OBJECT_FADE_OUT_MS, 600, 400, 0),
+            0
+        );
+    }
+
+    #[test]
+    fn hidden_circle_uses_same_post_hit_fade_out() {
+        let object = test_circle(1000);
+        assert_eq!(object_alpha(&object, 1000, 600, 400, MOD_HIDDEN), 0);
+        assert_eq!(
+            object_alpha(
+                &object,
+                1000 + HIT_OBJECT_FADE_OUT_MS / 2,
+                600,
+                400,
+                MOD_HIDDEN
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn hidden_objects_fade_out_early_during_preempt() {
+        assert_eq!(hidden_pre_hit_alpha(0, 1000), 0.0);
+        assert!(hidden_pre_hit_alpha(120, 1000) > 0.75);
+        assert!(hidden_pre_hit_alpha(360, 1000) < 0.75);
+        assert_eq!(hidden_pre_hit_alpha(650, 1000), 0.0);
+    }
+
+    #[test]
+    fn hidden_slider_is_gone_after_hit_time() {
+        let object = test_slider(1000, 1800);
+        assert!(!hidden_slider_has_disappeared(&object, 999, MOD_HIDDEN));
+        assert!(hidden_slider_has_disappeared(&object, 1000, MOD_HIDDEN));
+        assert!(hidden_slider_has_disappeared(&object, 1400, MOD_HIDDEN));
+        assert_eq!(object_alpha(&object, 1000, 600, 400, MOD_HIDDEN), 0);
+        assert_eq!(slider_object_alpha(&object, 1000, 255, MOD_HIDDEN), 0);
+        assert_eq!(slider_object_alpha(&object, 1400, 255, MOD_HIDDEN), 0);
+    }
+
+    #[test]
+    fn slider_control_points_follow_stack_offset() {
+        let mut object = test_slider(1000, 1800);
+        object.x = 256;
+        object.y = 192;
+        object.stacked_x = 250.0;
+        object.stacked_y = 186.0;
+        let HitObjectKind::Slider { ref mut curve, .. } = object.kind else {
+            unreachable!("test object is slider");
+        };
+        *curve = "L|356:192".to_string();
+        let curve = curve.clone();
+
+        let points = slider_control_points(&object, &curve);
+        assert_eq!(points[0], (250.0, 186.0));
+        assert_eq!(points[1], (350.0, 186.0));
+    }
+
+    #[test]
+    fn hidden_slider_post_hit_draws_no_pixels_even_with_cursor() {
+        let beatmap = test_beatmap(vec![test_slider(1000, 1800)]);
+        let replay_metadata = test_replay_metadata(MOD_HIDDEN | MOD_AUTOPLAY);
+        let timeline = ReplayVisualTimeline::new(&beatmap, &replay_metadata, &[]);
+        let transform = PlayfieldTransform::new(640, 360);
+        let skin_assets = PreparedSkinAssets::new(&SkinAssets::default(), transform, 5.0, 640, 360);
+        let prepared = PreparedHitObjects::new(&beatmap, transform, 640, 360, true);
+        let base = Canvas::new(640, 360).expect("canvas");
+        let replay_frames = vec![
+            crate::replay::ReplayFrame {
+                time_delta: 1040,
+                time: 1040,
+                x: 262.0,
+                y: 192.0,
+                keys: 1,
+            },
+            crate::replay::ReplayFrame {
+                time_delta: 260,
+                time: 1300,
+                x: 286.0,
+                y: 192.0,
+                keys: 1,
+            },
+        ];
+        let cursor = Some(SampledCursor {
+            x: 286.0,
+            y: 192.0,
+            keys: 1,
+        });
+        let mut with_slider = base.clone();
+        let mut without_slider = base.clone();
+
+        let with_stats = render_preview_canvas_into(
+            &mut with_slider,
+            &base,
+            false,
+            &beatmap,
+            &timeline,
+            &[0],
+            &skin_assets,
+            &prepared,
+            &replay_frames,
+            cursor,
+            None,
+            1300,
+            640,
+            360,
+        );
+        let without_stats = render_preview_canvas_into(
+            &mut without_slider,
+            &base,
+            false,
+            &beatmap,
+            &timeline,
+            &[],
+            &skin_assets,
+            &prepared,
+            &replay_frames,
+            cursor,
+            None,
+            1300,
+            640,
+            360,
+        );
+
+        assert_eq!(with_stats.visible_object_count, 0);
+        assert_eq!(with_stats.visible_slider_body_count, 0);
+        assert_eq!(with_slider.pixels, without_slider.pixels);
+        assert_eq!(without_stats.visible_object_count, 0);
+    }
+
+    #[test]
+    fn hidden_slider_active_keeps_cursor_trail_pixels() {
+        let beatmap = test_beatmap(vec![test_slider(1000, 1800)]);
+        let transform = PlayfieldTransform::new(640, 360);
+        let skin_assets = PreparedSkinAssets::new(&SkinAssets::default(), transform, 5.0, 640, 360);
+        let base = Canvas::new(640, 360).expect("canvas");
+        let mut with_trail = base.clone();
+
+        draw_cursor_trail(
+            &mut with_trail,
+            transform,
+            &skin_assets,
+            &beatmap,
+            &[],
+            MOD_HIDDEN | MOD_AUTOPLAY,
+            1300,
+        );
+
+        assert_ne!(with_trail.pixels, base.pixels);
+    }
+
+    #[test]
+    fn hidden_cursor_trail_keeps_active_slider_samples() {
+        let beatmap = test_beatmap(vec![test_slider(1000, 1800)]);
+
+        assert!(should_draw_cursor_trail(&beatmap, 720, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail(&beatmap, 748, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail(&beatmap, 990, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail(&beatmap, 1000, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail(&beatmap, 1800, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail(&beatmap, 2060, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail(&beatmap, 2061, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail(&beatmap, 1400, 0));
+
+        assert!(should_draw_cursor_trail_sample(&beatmap, 720, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail_sample(&beatmap, 748, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail_sample(&beatmap, 990, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail_sample(&beatmap, 1000, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail_sample(&beatmap, 1400, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail_sample(&beatmap, 1800, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail_sample(&beatmap, 1820, MOD_HIDDEN));
+        assert!(should_draw_cursor_trail_sample(&beatmap, 1400, 0));
+    }
+
+    #[test]
+    fn hidden_slider_end_judgement_draws_no_pixels() {
+        let beatmap = test_beatmap(vec![test_slider(1000, 1800)]);
+        let replay_metadata = test_replay_metadata(MOD_HIDDEN | MOD_AUTOPLAY);
+        let timeline = ReplayVisualTimeline::new(&beatmap, &replay_metadata, &[]);
+        let transform = PlayfieldTransform::new(640, 360);
+        let skin_assets = PreparedSkinAssets::new(&SkinAssets::default(), transform, 5.0, 640, 360);
+        let prepared = PreparedHitObjects::new(&beatmap, transform, 640, 360, true);
+        let base = Canvas::new(640, 360).expect("canvas");
+        let cursor = Some(SampledCursor {
+            x: 356.0,
+            y: 192.0,
+            keys: 1,
+        });
+        let mut with_slider = base.clone();
+        let mut without_slider = base.clone();
+
+        render_preview_canvas_into(
+            &mut with_slider,
+            &base,
+            false,
+            &beatmap,
+            &timeline,
+            &[0],
+            &skin_assets,
+            &prepared,
+            &[],
+            cursor,
+            None,
+            1800,
+            640,
+            360,
+        );
+        render_preview_canvas_into(
+            &mut without_slider,
+            &base,
+            false,
+            &beatmap,
+            &timeline,
+            &[],
+            &skin_assets,
+            &prepared,
+            &[],
+            cursor,
+            None,
+            1800,
+            640,
+            360,
+        );
+
+        assert_eq!(with_slider.pixels, without_slider.pixels);
+    }
+
+    fn test_circle(time: i32) -> HitObject {
+        HitObject {
+            x: 256,
+            y: 192,
+            stacked_x: 256.0,
+            stacked_y: 192.0,
+            time,
+            kind: HitObjectKind::Circle,
+            hit_sound: 0,
+            sample: HitSample::default(),
+            end_time: time,
+            new_combo: false,
+            combo_index: 0,
+            combo_number: 1,
+        }
+    }
+
+    fn test_slider(time: i32, end_time: i32) -> HitObject {
+        HitObject {
+            x: 256,
+            y: 192,
+            stacked_x: 256.0,
+            stacked_y: 192.0,
+            time,
+            kind: HitObjectKind::Slider {
+                curve: "L|356:192".to_string(),
+                repeat_count: 1,
+                pixel_length: 100.0,
+            },
+            hit_sound: 0,
+            sample: HitSample::default(),
+            end_time,
+            new_combo: false,
+            combo_index: 0,
+            combo_number: 1,
+        }
+    }
+
+    fn test_beatmap(hit_objects: Vec<HitObject>) -> Beatmap {
+        Beatmap {
+            audio_filename: None,
+            background_filename: None,
+            stack_leniency: 0.7,
+            title: "test".to_string(),
+            artist: "test".to_string(),
+            creator: "test".to_string(),
+            version: "test".to_string(),
+            beatmap_id: None,
+            beatmap_set_id: None,
+            hp_drain_rate: 5.0,
+            circle_size: 5.0,
+            overall_difficulty: 5.0,
+            approach_rate: 9.0,
+            slider_multiplier: 1.4,
+            slider_tick_rate: 1.0,
+            combo_colors: vec![ComboColor {
+                r: 255,
+                g: 192,
+                b: 0,
+            }],
+            timing_points: Vec::new(),
+            hit_objects,
+        }
+    }
+
+    fn test_replay_metadata(mods: i32) -> ReplayMetadata {
+        ReplayMetadata {
+            game_mode: 0,
+            game_version: 0,
+            beatmap_md5: String::new(),
+            player_name: "auto-play".to_string(),
+            replay_md5: String::new(),
+            count_300: 1,
+            count_100: 0,
+            count_50: 0,
+            count_geki: 0,
+            count_katu: 0,
+            count_miss: 0,
+            score: 300,
+            max_combo: 1,
+            perfect: true,
+            mods,
+            life_bar_graph: String::new(),
+            timestamp: 0,
+            replay_data_length: 0,
+            replay_data: Vec::new(),
+        }
     }
 }

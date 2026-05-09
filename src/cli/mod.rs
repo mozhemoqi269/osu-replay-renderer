@@ -1,9 +1,12 @@
 use std::path::PathBuf;
 
+use crate::osu_mods::parse_mods;
+
 #[derive(Debug)]
 pub enum Command {
     Help,
     Render(RenderArgs),
+    Autoplay(AutoplayArgs),
     Frame(FrameArgs),
     Frames(FrameSequenceArgs),
     FramesRaw(FrameRawBenchmarkArgs),
@@ -16,6 +19,24 @@ pub struct RenderArgs {
     pub replay: PathBuf,
     pub output: PathBuf,
     pub skin: Option<PathBuf>,
+    pub start_ms: i32,
+    pub duration_ms: Option<u32>,
+    pub width: u32,
+    pub height: u32,
+    pub render_scale: RenderScale,
+    pub output_scale: OutputScale,
+    pub fps: u32,
+    pub max_size_mb: u32,
+    pub audio_kbps: u32,
+    pub hitsound_offset_ms: i32,
+}
+
+#[derive(Debug)]
+pub struct AutoplayArgs {
+    pub beatmap: PathBuf,
+    pub output: PathBuf,
+    pub skin: Option<PathBuf>,
+    pub mods: i32,
     pub start_ms: i32,
     pub duration_ms: Option<u32>,
     pub width: u32,
@@ -98,6 +119,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("render") => parse_render(args).map(Command::Render),
+        Some("autoplay") => parse_autoplay(args).map(Command::Autoplay),
         Some("frame") => parse_frame(args).map(Command::Frame),
         Some("frames") => parse_frames(args).map(Command::Frames),
         Some("frames-raw") => parse_frames_raw(args).map(Command::FramesRaw),
@@ -105,6 +127,76 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         Some("--help") | Some("-h") | None => Ok(Command::Help),
         Some(command) => Err(format!("unknown command: {command}\n\n{}", help_text())),
     }
+}
+
+fn parse_autoplay(args: impl Iterator<Item = String>) -> Result<AutoplayArgs, String> {
+    let mut autoplay_args = AutoplayArgs {
+        beatmap: PathBuf::new(),
+        output: PathBuf::new(),
+        skin: None,
+        mods: 0,
+        start_ms: 0,
+        duration_ms: None,
+        width: 1920,
+        height: 1080,
+        render_scale: RenderScale::Native,
+        output_scale: OutputScale::Render,
+        fps: 60,
+        max_size_mb: 50,
+        audio_kbps: 128,
+        hitsound_offset_ms: 0,
+    };
+
+    let mut args = args.peekable();
+    while let Some(flag) = args.next() {
+        let value = match flag.as_str() {
+            "--beatmap"
+            | "--output"
+            | "--skin"
+            | "--mods"
+            | "--width"
+            | "--height"
+            | "--fps"
+            | "--max-size-mb"
+            | "--audio-kbps"
+            | "--start-ms"
+            | "--duration-ms"
+            | "--render-scale"
+            | "--output-scale"
+            | "--hitsound-offset-ms" => args
+                .next()
+                .ok_or_else(|| format!("missing value for {flag}"))?,
+            "--help" | "-h" => return Err(help_text()),
+            _ => return Err(format!("unknown autoplay option: {flag}")),
+        };
+
+        match flag.as_str() {
+            "--beatmap" => autoplay_args.beatmap = PathBuf::from(value),
+            "--output" => autoplay_args.output = PathBuf::from(value),
+            "--skin" => autoplay_args.skin = Some(PathBuf::from(value)),
+            "--mods" => autoplay_args.mods |= parse_mods(&value)?,
+            "--start-ms" => autoplay_args.start_ms = parse_non_negative_i32(&flag, &value)?,
+            "--duration-ms" => autoplay_args.duration_ms = Some(parse_positive_u32(&flag, &value)?),
+            "--width" => autoplay_args.width = parse_positive_u32(&flag, &value)?,
+            "--height" => autoplay_args.height = parse_positive_u32(&flag, &value)?,
+            "--render-scale" => autoplay_args.render_scale = parse_render_scale(&value)?,
+            "--output-scale" => autoplay_args.output_scale = parse_output_scale(&value)?,
+            "--fps" => autoplay_args.fps = parse_positive_u32(&flag, &value)?,
+            "--max-size-mb" => autoplay_args.max_size_mb = parse_positive_u32(&flag, &value)?,
+            "--audio-kbps" => autoplay_args.audio_kbps = parse_positive_u32(&flag, &value)?,
+            "--hitsound-offset-ms" => autoplay_args.hitsound_offset_ms = parse_i32(&flag, &value)?,
+            _ => unreachable!("flag was validated before match"),
+        }
+    }
+
+    if autoplay_args.beatmap.as_os_str().is_empty() {
+        return Err("missing required option: --beatmap".to_string());
+    }
+    if autoplay_args.output.as_os_str().is_empty() {
+        return Err("missing required option: --output".to_string());
+    }
+
+    Ok(autoplay_args)
 }
 
 fn parse_render(args: impl Iterator<Item = String>) -> Result<RenderArgs, String> {
@@ -440,5 +532,5 @@ fn parse_i32(flag: &str, value: &str) -> Result<i32, String> {
 }
 
 pub fn help_text() -> String {
-    "usage:\n  osu-render render --beatmap <map.osu|map.osz> --replay <score.osr> --output <out.mp4> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms <ms>] [--width 1920] [--height 1080] [--render-scale native|auto] [--output-scale render|full] [--fps 60] [--max-size-mb 50] [--audio-kbps 128] [--hitsound-offset-ms 0]\n  osu-render frame --beatmap <map.osu|map.osz> --replay <score.osr> --output <out.png> --time-ms <ms> [--skin <dir|skin.osk>] [--width 1920] [--height 1080]\n  osu-render frames --beatmap <map.osu|map.osz> --replay <score.osr> --output-dir <dir> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms 1000] [--fps 60] [--width 1920] [--height 1080]\n  osu-render frames-raw --beatmap <map.osu|map.osz> --replay <score.osr> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms 1000] [--fps 60] [--width 1920] [--height 1080]\n  osu-render video-prototype --beatmap <map.osu|map.osz> --replay <score.osr> --output <out.mp4> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms 1000] [--fps 60] [--render-width 960] [--render-height 540] [--output-width 1920] [--output-height 1080] [--video-kbps 2500] [--audio-kbps 128] [--hitsound-offset-ms 0]".to_string()
+    "usage:\n  osu-render render --beatmap <map.osu|map.osz> --replay <score.osr> --output <out.mp4> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms <ms>] [--width 1920] [--height 1080] [--render-scale native|auto] [--output-scale render|full] [--fps 60] [--max-size-mb 50] [--audio-kbps 128] [--hitsound-offset-ms 0]\n  osu-render autoplay --beatmap <map.osu|map.osz> --output <out.mp4> [--mods HD,DT] [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms <ms>] [--width 1920] [--height 1080] [--render-scale native|auto] [--output-scale render|full] [--fps 60] [--max-size-mb 50] [--audio-kbps 128] [--hitsound-offset-ms 0]\n  osu-render frame --beatmap <map.osu|map.osz> --replay <score.osr> --output <out.png> --time-ms <ms> [--skin <dir|skin.osk>] [--width 1920] [--height 1080]\n  osu-render frames --beatmap <map.osu|map.osz> --replay <score.osr> --output-dir <dir> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms 1000] [--fps 60] [--width 1920] [--height 1080]\n  osu-render frames-raw --beatmap <map.osu|map.osz> --replay <score.osr> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms 1000] [--fps 60] [--width 1920] [--height 1080]\n  osu-render video-prototype --beatmap <map.osu|map.osz> --replay <score.osr> --output <out.mp4> [--skin <dir|skin.osk>] [--start-ms 0] [--duration-ms 1000] [--fps 60] [--render-width 960] [--render-height 540] [--output-width 1920] [--output-height 1080] [--video-kbps 2500] [--audio-kbps 128] [--hitsound-offset-ms 0]".to_string()
 }

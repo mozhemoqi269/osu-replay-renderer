@@ -7,13 +7,21 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
+use crate::assets;
 use crate::beatmap::{Beatmap, HitObjectKind, HitSample};
-use crate::cli::{OutputScale, RenderArgs, RenderScale, VideoPrototypeArgs};
+use crate::cli::{AutoplayArgs, OutputScale, RenderArgs, RenderScale, VideoPrototypeArgs};
 use crate::frame;
+use crate::osu_mods::{
+    MOD_AUTOPLAY, clock_rate_from_mods, is_default_clock_rate, output_duration_from_gameplay,
+    output_time_from_gameplay_delta,
+};
 use crate::render::RenderPlan;
 
 const HITSOUND_SAMPLE_RATE: u32 = 44_100;
 const HITSOUND_CHANNELS: usize = 2;
+const MIX_ADDITION_HITSOUNDS: bool = false;
+const MIX_SLIDER_TICKS: bool = false;
+const RESULTS_DISPLAY_DELAY_MS: u32 = 1_000;
 
 #[derive(Debug, Clone, Copy)]
 pub struct BitrateBudget {
@@ -31,6 +39,7 @@ pub struct VideoPrototypeResult {
     pub fps: u32,
     pub frame_count: u32,
     pub duration_ms: u32,
+    pub clock_rate: f64,
     pub video_kbps: u32,
     pub elapsed_ms: u128,
     pub output_bytes: u64,
@@ -47,15 +56,77 @@ pub struct RenderVideoResult {
     pub fps: u32,
     pub frame_count: u32,
     pub duration_ms: u32,
+    pub clock_rate: f64,
     pub video_kbps: u32,
     pub elapsed_ms: u128,
     pub output_bytes: u64,
 }
 
+#[derive(Debug)]
+pub struct AutoplayVideoResult {
+    pub output: String,
+    pub beatmap: String,
+    pub beatmap_dir: String,
+    pub audio: Option<String>,
+    pub player_name: String,
+    pub mods: i32,
+    pub render_width: u32,
+    pub render_height: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub fps: u32,
+    pub frame_count: u32,
+    pub duration_ms: u32,
+    pub clock_rate: f64,
+    pub video_kbps: u32,
+    pub elapsed_ms: u128,
+    pub output_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct VideoEncodeArgs {
+    output: PathBuf,
+    start_ms: i32,
+    duration_ms: u32,
+    fps: u32,
+    render_width: u32,
+    render_height: u32,
+    output_width: u32,
+    output_height: u32,
+    video_kbps: u32,
+    audio_kbps: u32,
+    hitsound_offset_ms: i32,
+}
+
+impl VideoEncodeArgs {
+    fn from_prototype(args: &VideoPrototypeArgs) -> Self {
+        Self {
+            output: args.output.clone(),
+            start_ms: args.start_ms,
+            duration_ms: args.duration_ms,
+            fps: args.fps,
+            render_width: args.render_width,
+            render_height: args.render_height,
+            output_width: args.output_width,
+            output_height: args.output_height,
+            video_kbps: args.video_kbps,
+            audio_kbps: args.audio_kbps,
+            hitsound_offset_ms: args.hitsound_offset_ms,
+        }
+    }
+}
+
 pub fn render_video(args: RenderArgs) -> Result<RenderVideoResult, String> {
     let plan = RenderPlan::from_args(args)?;
-    let duration_ms = plan.duration_ms.or(plan.estimated_duration_ms).unwrap_or(0);
-    let video_kbps = plan.video_bitrate_kbps.unwrap_or(2500).clamp(700, 3500);
+    let duration_ms = output_duration_with_results_delay(
+        plan.duration_ms,
+        plan.beatmap_metadata.last_object_end_time(),
+        plan.start_ms,
+        plan.clock_rate,
+    );
+    let video_kbps = BitrateBudget::new(plan.max_size_mb, plan.audio_kbps)
+        .video_kbps(duration_ms)
+        .clamp(700, 3500);
     let audio_path = resolve_audio_path(
         &plan.beatmap_dir,
         plan.beatmap_metadata.audio_filename.as_deref(),
@@ -99,6 +170,74 @@ pub fn render_video(args: RenderArgs) -> Result<RenderVideoResult, String> {
         fps: result.fps,
         frame_count: result.frame_count,
         duration_ms: result.duration_ms,
+        clock_rate: result.clock_rate,
+        video_kbps: result.video_kbps,
+        elapsed_ms: result.elapsed_ms,
+        output_bytes: result.output_bytes,
+    })
+}
+
+pub fn render_autoplay_video(args: AutoplayArgs) -> Result<AutoplayVideoResult, String> {
+    let mods = args.mods | MOD_AUTOPLAY;
+    let resolved_inputs = assets::resolve_beatmap_only(&args.beatmap, args.skin.as_deref())?;
+    let beatmap_metadata = crate::beatmap::parse_beatmap(&resolved_inputs.beatmap_path)?;
+    let clock_rate = clock_rate_from_mods(mods);
+    let duration_ms = output_duration_with_results_delay(
+        args.duration_ms,
+        beatmap_metadata.last_object_end_time(),
+        args.start_ms,
+        clock_rate,
+    );
+    let video_kbps = BitrateBudget::new(args.max_size_mb, args.audio_kbps)
+        .video_kbps(duration_ms)
+        .clamp(700, 3500);
+    let audio_path = resolve_audio_path(
+        &resolved_inputs.beatmap_dir,
+        beatmap_metadata.audio_filename.as_deref(),
+    );
+    let render_width = match args.render_scale {
+        RenderScale::Auto => default_render_width(args.width),
+        RenderScale::Native => args.width,
+    };
+    let render_height = match args.render_scale {
+        RenderScale::Auto => default_render_height(args.height),
+        RenderScale::Native => args.height,
+    };
+    let (output_width, output_height) = match args.output_scale {
+        OutputScale::Render => (render_width, render_height),
+        OutputScale::Full => (args.width, args.height),
+    };
+    let frame_plan =
+        frame::raw_frame_plan_from_autoplay_args(&args, duration_ms, render_width, render_height)?;
+    let encode_args = VideoEncodeArgs {
+        output: args.output.clone(),
+        start_ms: args.start_ms,
+        duration_ms,
+        fps: args.fps,
+        render_width,
+        render_height,
+        output_width,
+        output_height,
+        video_kbps,
+        audio_kbps: args.audio_kbps,
+        hitsound_offset_ms: args.hitsound_offset_ms,
+    };
+    let result = encode_video_with_audio(encode_args, frame_plan, audio_path.as_deref())?;
+    Ok(AutoplayVideoResult {
+        output: result.output,
+        beatmap: resolved_inputs.beatmap_path.display().to_string(),
+        beatmap_dir: resolved_inputs.beatmap_dir.display().to_string(),
+        audio: audio_path.map(|path| path.display().to_string()),
+        player_name: "auto-play".to_string(),
+        mods,
+        render_width: result.render_width,
+        render_height: result.render_height,
+        output_width: result.output_width,
+        output_height: result.output_height,
+        fps: result.fps,
+        frame_count: result.frame_count,
+        duration_ms: result.duration_ms,
+        clock_rate: result.clock_rate,
         video_kbps: result.video_kbps,
         elapsed_ms: result.elapsed_ms,
         output_bytes: result.output_bytes,
@@ -113,6 +252,15 @@ fn render_video_with_audio(
     args: VideoPrototypeArgs,
     audio_path: Option<&Path>,
 ) -> Result<VideoPrototypeResult, String> {
+    let plan = frame::raw_frame_plan_from_video_args(&args)?;
+    encode_video_with_audio(VideoEncodeArgs::from_prototype(&args), plan, audio_path)
+}
+
+fn encode_video_with_audio(
+    args: VideoEncodeArgs,
+    plan: frame::RawFrameRenderPlan,
+    audio_path: Option<&Path>,
+) -> Result<VideoPrototypeResult, String> {
     if let Some(parent) = args
         .output
         .parent()
@@ -122,9 +270,9 @@ fn render_video_with_audio(
             .map_err(|error| format!("create output dir {}: {error}", parent.display()))?;
     }
 
-    let plan = frame::raw_frame_plan_from_video_args(&args)?;
     let frame_count = plan.frame_count;
     let actual_duration_ms = plan.duration_ms;
+    let clock_rate = plan.clock_rate();
     let frame_bytes = frame_buffer_bytes(args.render_width, args.render_height)?;
     let hitsound_track = prepare_hitsound_track(&args, &plan)?;
     let temp_output = temporary_video_output_path(&args.output);
@@ -176,9 +324,14 @@ fn render_video_with_audio(
     command.arg("-map").arg("0:v:0");
     match (audio_path.is_some(), hitsound_track.as_ref()) {
         (true, Some(_)) => {
+            let filter = format!(
+                "{};{};[bg][hs]amix=inputs=2:duration=first:dropout_transition=0[aout]",
+                audio_filter("1:a", clock_rate, Some(0.74), "bg"),
+                audio_filter("2:a", 1.0, Some(2.05), "hs")
+            );
             command
                 .arg("-filter_complex")
-                .arg("[1:a]volume=0.74[bg];[2:a]volume=2.05[hs];[bg][hs]amix=inputs=2:duration=first:dropout_transition=0[aout]")
+                .arg(filter)
                 .arg("-map")
                 .arg("[aout]")
                 .arg("-c:a")
@@ -188,14 +341,27 @@ fn render_video_with_audio(
                 .arg("-shortest");
         }
         (true, None) => {
-            command
-                .arg("-map")
-                .arg("1:a:0")
-                .arg("-c:a")
-                .arg("aac")
-                .arg("-b:a")
-                .arg(format!("{}k", args.audio_kbps))
-                .arg("-shortest");
+            if is_default_clock_rate(clock_rate) {
+                command
+                    .arg("-map")
+                    .arg("1:a:0")
+                    .arg("-c:a")
+                    .arg("aac")
+                    .arg("-b:a")
+                    .arg(format!("{}k", args.audio_kbps))
+                    .arg("-shortest");
+            } else {
+                command
+                    .arg("-filter_complex")
+                    .arg(audio_filter("1:a", clock_rate, None, "aout"))
+                    .arg("-map")
+                    .arg("[aout]")
+                    .arg("-c:a")
+                    .arg("aac")
+                    .arg("-b:a")
+                    .arg(format!("{}k", args.audio_kbps))
+                    .arg("-shortest");
+            }
         }
         (false, Some(_)) => {
             command
@@ -265,6 +431,7 @@ fn render_video_with_audio(
         fps: args.fps,
         frame_count,
         duration_ms: actual_duration_ms,
+        clock_rate,
         video_kbps: args.video_kbps,
         elapsed_ms,
         output_bytes,
@@ -389,7 +556,7 @@ impl HitsoundBank {
 }
 
 fn prepare_hitsound_track(
-    args: &VideoPrototypeArgs,
+    args: &VideoEncodeArgs,
     plan: &frame::RawFrameRenderPlan,
 ) -> Result<Option<TemporaryHitsoundTrack>, String> {
     let Some(skin_dir) = plan.skin_dir() else {
@@ -398,6 +565,7 @@ fn prepare_hitsound_track(
     let mut bank = HitsoundBank::new(skin_dir);
     let click_events = frame::ReplayClickEvents::new(plan.replay_frames());
     let replay_hit_window = frame::replay_hit_window_ms(plan.beatmap());
+    let clock_rate = plan.clock_rate();
     if bank
         .get(SampleSet::Normal, SampleKind::HitNormal, 0)?
         .is_none()
@@ -415,7 +583,9 @@ fn prepare_hitsound_track(
         let volume = object_volume(&object.sample, timing.volume);
         let judgement = plan.judgement_for_object(object_index);
         if judgement == Some(crate::frame::JudgementResult::Miss) {
-            let relative_ms = object.time - args.start_ms + args.hitsound_offset_ms;
+            let relative_ms =
+                output_time_from_gameplay_delta(object.time - args.start_ms, clock_rate)
+                    + args.hitsound_offset_ms;
             if relative_ms < -500 || relative_ms > args.duration_ms as i32 + 500 {
                 combo = 0;
                 continue;
@@ -426,7 +596,8 @@ fn prepare_hitsound_track(
             let hit_time = click_events
                 .nearest_time(object.time, replay_hit_window)
                 .unwrap_or(object.time);
-            let relative_ms = hit_time - args.start_ms + args.hitsound_offset_ms;
+            let relative_ms = output_time_from_gameplay_delta(hit_time - args.start_ms, clock_rate)
+                + args.hitsound_offset_ms;
             if relative_ms < -500 || relative_ms > args.duration_ms as i32 + 500 {
                 combo = combo.saturating_add(1);
                 continue;
@@ -441,7 +612,7 @@ fn prepare_hitsound_track(
             )?;
             combo = combo.saturating_add(1);
         }
-        if let HitObjectKind::Slider { repeat_count, .. } = &object.kind {
+        if MIX_SLIDER_TICKS && let HitObjectKind::Slider { repeat_count, .. } = &object.kind {
             let sample_set = effective_sample_set(object.sample.normal_set, timing.sample_set);
             let sample_index = effective_sample_index(object.sample.index, timing.sample_index);
             let Some(sample) = bank.get(sample_set, SampleKind::SliderTick, sample_index)? else {
@@ -455,6 +626,7 @@ fn prepare_hitsound_track(
                 *repeat_count,
                 args.start_ms,
                 args.duration_ms,
+                clock_rate,
                 args.hitsound_offset_ms,
                 volume * 0.62,
             );
@@ -478,6 +650,7 @@ fn mix_slider_ticks(
     repeat_count: i32,
     render_start_ms: i32,
     render_duration_ms: u32,
+    clock_rate: f64,
     hitsound_offset_ms: i32,
     volume: f32,
 ) -> usize {
@@ -488,7 +661,8 @@ fn mix_slider_ticks(
     for tick_index in 1..=tick_count {
         let tick_time = object_time
             + (f64::from(span) * f64::from(tick_index) / f64::from(tick_count + 1)).round() as i32;
-        let relative_ms = tick_time - render_start_ms + hitsound_offset_ms;
+        let relative_ms = output_time_from_gameplay_delta(tick_time - render_start_ms, clock_rate)
+            + hitsound_offset_ms;
         if relative_ms < -250 || relative_ms > render_duration_ms as i32 + 250 {
             continue;
         }
@@ -513,9 +687,9 @@ fn mix_object_hitsounds(
     timing: HitsoundTiming,
     relative_ms: i32,
 ) -> Result<usize, String> {
-    let normal_set = effective_sample_set(hit_sample.normal_set, timing.sample_set);
+    let normal_set = SampleSet::Normal;
     let addition_set = effective_sample_set(hit_sample.addition_set, normal_set.as_i32());
-    let sample_index = effective_sample_index(hit_sample.index, timing.sample_index);
+    let sample_index = 0;
     let volume = object_volume(hit_sample, timing.volume);
     let mut count = 0_usize;
 
@@ -523,19 +697,19 @@ fn mix_object_hitsounds(
         mix_sample(mix, sample, relative_ms, volume * 0.92);
         count += 1;
     }
-    if hit_sound & 2 != 0 {
+    if MIX_ADDITION_HITSOUNDS && hit_sound & 2 != 0 {
         if let Some(sample) = bank.get(addition_set, SampleKind::HitWhistle, sample_index)? {
             mix_sample(mix, sample, relative_ms, volume * 0.78);
             count += 1;
         }
     }
-    if hit_sound & 4 != 0 {
+    if MIX_ADDITION_HITSOUNDS && hit_sound & 4 != 0 {
         if let Some(sample) = bank.get(addition_set, SampleKind::HitFinish, sample_index)? {
             mix_sample(mix, sample, relative_ms, volume * 0.78);
             count += 1;
         }
     }
-    if hit_sound & 8 != 0 {
+    if MIX_ADDITION_HITSOUNDS && hit_sound & 8 != 0 {
         if let Some(sample) = bank.get(addition_set, SampleKind::HitClap, sample_index)? {
             mix_sample(mix, sample, relative_ms, volume * 0.78);
             count += 1;
@@ -802,6 +976,7 @@ impl VideoPrototypeResult {
                 "  \"fps\": {},\n",
                 "  \"frame_count\": {},\n",
                 "  \"duration_ms\": {},\n",
+                "  \"clock_rate\": {},\n",
                 "  \"video_kbps\": {},\n",
                 "  \"elapsed_ms\": {},\n",
                 "  \"output_bytes\": {}\n",
@@ -815,6 +990,7 @@ impl VideoPrototypeResult {
             self.fps,
             self.frame_count,
             self.duration_ms,
+            self.clock_rate,
             self.video_kbps,
             self.elapsed_ms,
             self.output_bytes
@@ -841,6 +1017,7 @@ impl RenderVideoResult {
                 "  \"fps\": {},\n",
                 "  \"frame_count\": {},\n",
                 "  \"duration_ms\": {},\n",
+                "  \"clock_rate\": {},\n",
                 "  \"video_kbps\": {},\n",
                 "  \"elapsed_ms\": {},\n",
                 "  \"output_bytes\": {}\n",
@@ -855,6 +1032,57 @@ impl RenderVideoResult {
             self.fps,
             self.frame_count,
             self.duration_ms,
+            self.clock_rate,
+            self.video_kbps,
+            self.elapsed_ms,
+            self.output_bytes
+        )
+    }
+}
+
+impl AutoplayVideoResult {
+    pub fn to_json(&self) -> String {
+        let audio = self
+            .audio
+            .as_ref()
+            .map(|path| format!("\"{}\"", escape_json(path)))
+            .unwrap_or_else(|| "null".to_string());
+        format!(
+            concat!(
+                "{{\n",
+                "  \"output\": \"{}\",\n",
+                "  \"beatmap\": \"{}\",\n",
+                "  \"beatmap_dir\": \"{}\",\n",
+                "  \"audio\": {},\n",
+                "  \"player_name\": \"{}\",\n",
+                "  \"mods\": {},\n",
+                "  \"render_width\": {},\n",
+                "  \"render_height\": {},\n",
+                "  \"output_width\": {},\n",
+                "  \"output_height\": {},\n",
+                "  \"fps\": {},\n",
+                "  \"frame_count\": {},\n",
+                "  \"duration_ms\": {},\n",
+                "  \"clock_rate\": {},\n",
+                "  \"video_kbps\": {},\n",
+                "  \"elapsed_ms\": {},\n",
+                "  \"output_bytes\": {}\n",
+                "}}"
+            ),
+            escape_json(&self.output),
+            escape_json(&self.beatmap),
+            escape_json(&self.beatmap_dir),
+            audio,
+            escape_json(&self.player_name),
+            self.mods,
+            self.render_width,
+            self.render_height,
+            self.output_width,
+            self.output_height,
+            self.fps,
+            self.frame_count,
+            self.duration_ms,
+            self.clock_rate,
             self.video_kbps,
             self.elapsed_ms,
             self.output_bytes
@@ -914,6 +1142,44 @@ fn format_seconds(ms: i32) -> String {
     format!("{:.3}", f64::from(ms) / 1000.0)
 }
 
+fn output_duration_with_results_delay(
+    explicit_duration_ms: Option<u32>,
+    last_object_end_time: Option<i32>,
+    start_ms: i32,
+    clock_rate: f64,
+) -> u32 {
+    if let Some(duration_ms) = explicit_duration_ms {
+        return output_duration_from_gameplay(duration_ms, clock_rate);
+    }
+
+    let render_start_ms = start_ms.max(0) as u32;
+    let last_object_end_ms = last_object_end_time
+        .map(|time| time.max(0) as u32)
+        .unwrap_or(0);
+    output_duration_from_gameplay(
+        last_object_end_ms
+            .saturating_sub(render_start_ms)
+            .saturating_add(RESULTS_DISPLAY_DELAY_MS),
+        clock_rate,
+    )
+}
+
+fn audio_filter(input: &str, clock_rate: f64, volume: Option<f64>, output: &str) -> String {
+    let mut filters = Vec::new();
+    if !is_default_clock_rate(clock_rate) {
+        filters.push(format!("atempo={clock_rate:.6}"));
+    }
+    if let Some(volume) = volume {
+        filters.push(format!("volume={volume:.2}"));
+    }
+
+    if filters.is_empty() {
+        format!("[{input}]anull[{output}]")
+    } else {
+        format!("[{input}]{}[{output}]", filters.join(","))
+    }
+}
+
 impl BitrateBudget {
     pub fn new(max_size_mb: u32, audio_kbps: u32) -> Self {
         Self {
@@ -940,11 +1206,31 @@ impl BitrateBudget {
 
 #[cfg(test)]
 mod tests {
-    use super::BitrateBudget;
+    use super::{BitrateBudget, output_duration_with_results_delay};
 
     #[test]
     fn estimates_video_bitrate_from_size_budget() {
         let bitrate = BitrateBudget::new(50, 128).video_kbps(180_000);
         assert!((2000..=2200).contains(&bitrate));
+    }
+
+    #[test]
+    fn adds_results_display_delay_after_last_object() {
+        assert_eq!(
+            output_duration_with_results_delay(None, Some(98_500), 0, 1.0),
+            99_500
+        );
+        assert_eq!(
+            output_duration_with_results_delay(None, Some(98_500), 90_000, 1.0),
+            9_500
+        );
+    }
+
+    #[test]
+    fn respects_explicit_duration_without_results_delay() {
+        assert_eq!(
+            output_duration_with_results_delay(Some(15_000), Some(98_500), 0, 1.0),
+            15_000
+        );
     }
 }
